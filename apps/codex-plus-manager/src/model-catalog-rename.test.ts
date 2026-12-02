@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import vm from "node:vm";
 
 const bundle = readFileSync(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -19,6 +19,18 @@ const installed = bundle.split("\n").slice(0, installedLines).join("\n").replace
   "  }\n\n  function codexPlusModelUnlockEnabled()",
 );
 const recentsKey = "codexPlus.modelPicker.recents.v1";
+const runtimeTimeouts = new Set<ReturnType<typeof setTimeout>>();
+
+afterEach(() => {
+  for (const timer of runtimeTimeouts) clearTimeout(timer);
+  runtimeTimeouts.clear();
+});
+
+function scheduleRuntimeTimeout(...args: Parameters<typeof setTimeout>) {
+  const timer = setTimeout(...args);
+  runtimeTimeouts.add(timer);
+  return timer;
+}
 
 class Element {
   tagName: string;
@@ -153,7 +165,7 @@ function runtime(initial = catalog({ "group/stable": "Before rename" }), include
   let catalogRead = async () => current;
   const context: any = {
     __CODEX_PLUS_TEST_SERVICE_TIER__: true, process, console,
-    setTimeout: includeBuiltins ? (callback: () => void) => { timers.set(++timerId, callback); return timerId; } : setTimeout,
+    setTimeout: includeBuiltins ? (callback: () => void) => { timers.set(++timerId, callback); return timerId; } : scheduleRuntimeTimeout,
     clearTimeout: includeBuiltins ? (id: number) => timers.delete(id) : clearTimeout,
     setInterval: includeBuiltins ? () => ++timerId : setInterval,
     clearInterval: includeBuiltins ? () => {} : clearInterval,

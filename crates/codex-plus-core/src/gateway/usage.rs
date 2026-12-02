@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Context;
-use chrono::Timelike;
+use chrono::{Days, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 
 use crate::gateway::balance::has_workbuddy_usage;
@@ -16,6 +16,8 @@ use crate::gateway::store::{GatewaySettings, ProviderPrice};
 use crate::request_log::{FINAL_RESPONSE_EVIDENCE_V1, RequestLogEntry};
 
 const USAGE_FILE: &str = "gateway-usage.json";
+const UNDATED_USAGE_DAY: &str = "1970-01-01";
+const MAX_CHART_DAYS: u64 = 3700;
 
 /// 一组请求的累计数字。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -201,15 +203,13 @@ impl UsageStore {
         gateway: &GatewaySettings,
     ) -> anyhow::Result<UsageSummary> {
         let file = self.load()?;
-        let first = match days {
-            Some(days) => shift_day(today, -(i64::from(days.max(1)) - 1)),
-            None => file
-                .days
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| today.to_string()),
+        let today_date = NaiveDate::parse_from_str(today, "%Y-%m-%d")?;
+        let days_before_today = |days| {
+            today_date
+                .checked_sub_days(Days::new(days))
+                .unwrap_or(NaiveDate::MIN)
         };
+        let first = days.map(|days| days_before_today(u64::from(days.saturating_sub(1))));
         let mut summary = UsageSummary::default();
         if days == Some(1) {
             summary.hours = Some(
@@ -221,13 +221,24 @@ impl UsageStore {
                     .collect(),
             );
         }
-        let mut day = first.clone();
-        // 逐天补齐，没有请求的日子也画一根空柱子。
-        let mut guard = 0;
-        while day.as_str() <= today && guard < 3700 {
-            let rows = file.days.get(&day).cloned().unwrap_or_default();
+        let mut dated_counts = BTreeMap::new();
+        for (day, rows) in &file.days {
+            // 旧版本可能按本地时区把零时间戳记在纪元当天或前一天。
+            let date = match day.as_str() {
+                UNDATED_USAGE_DAY | "1969-12-31" => None,
+                _ => NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                    .ok()
+                    .filter(|date| date.to_string() == *day),
+            };
+            match date {
+                Some(date) if date > today_date || first.is_some_and(|first| date < first) => {
+                    continue;
+                }
+                None if first.is_some() => continue,
+                _ => {}
+            }
             let mut counts = UsageCounts::default();
-            for row in &rows {
+            for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
                 let price = gateway
@@ -261,6 +272,9 @@ impl UsageStore {
                 if let Some(price) = price {
                     add_cost(&mut summary.costs, price, &row.counts);
                 }
+                if date.is_none() {
+                    continue;
+                }
                 summary.daily_routes.push(UsageRouteDay {
                     date: day.clone(),
                     agent: row.agent.clone(),
@@ -274,13 +288,23 @@ impl UsageStore {
                     scoped_workbuddy_credits: row.scoped_workbuddy_credits,
                 });
             }
-            summary.days.push(UsageDay {
-                date: day.clone(),
-                counts,
-            });
-            day = shift_day(&day, 1);
-            guard += 1;
+            if let Some(date) = date {
+                dated_counts.insert(date, counts);
+            }
         }
+        // 图表只补齐最近的日期；这个上限不影响上面的总量和分组统计。
+        let chart_first = first
+            .or_else(|| dated_counts.first_key_value().map(|(&date, _)| date))
+            .unwrap_or(today_date)
+            .max(days_before_today(MAX_CHART_DAYS - 1));
+        summary.days = chart_first
+            .iter_days()
+            .take_while(|date| *date <= today_date)
+            .map(|date| UsageDay {
+                date: date.to_string(),
+                counts: dated_counts.get(&date).copied().unwrap_or_default(),
+            })
+            .collect();
         if let (Some(first), Some(last)) =
             (summary.daily_routes.first(), summary.daily_routes.last())
         {
@@ -662,7 +686,7 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
         let day = local.format("%Y-%m-%d").to_string();
         store.record_at(&day, Some(local.hour() as u8), row)
     } else {
-        store.record(&local_day(timestamp), row)
+        store.record(UNDATED_USAGE_DAY, row)
     }
 }
 
@@ -672,6 +696,43 @@ mod tests {
     use crate::gateway::store::GatewayProvider;
     use crate::request_log::RequestUsage;
     use crate::settings::RelayProfile;
+
+    #[test]
+    fn all_time_totals_are_independent_of_unknown_dates_and_chart_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(dir.path().join(USAGE_FILE));
+        let gateway = GatewaySettings::default();
+        let record = |date, calls| {
+            let mut row = UsageRow::default();
+            row.counts.calls = calls;
+            store.record(date, row).unwrap();
+        };
+        let today = "2026-11-25";
+        record("1969-12-31", 1);
+        record("1970-01-01", 3);
+        record("2026-11-23", 5);
+        record(today, 8);
+        let original = std::fs::read(&store.path).unwrap();
+
+        let all = store.summary(today, None, &gateway).unwrap();
+        assert_eq!(all.totals.calls, 17);
+        assert_eq!(all.by_provider[0].counts.calls, 17);
+        assert_eq!(all.days.len(), 3);
+        assert_eq!(all.days[0].date, "2026-11-23");
+        assert_eq!(all.days[1].counts.calls, 0);
+        assert_eq!(all.daily_routes.len(), 2);
+        assert_eq!(all.observed_date_range.unwrap().first, "2026-11-23");
+        let recent = store.summary(today, Some(7), &gateway).unwrap();
+        assert_eq!(recent.totals.calls, 13);
+        assert_eq!(std::fs::read(&store.path).unwrap(), original);
+
+        record("2010-01-01", 11);
+        let all = store.summary(today, None, &gateway).unwrap();
+        assert_eq!(all.totals.calls, 28);
+        assert_eq!(all.days.len(), MAX_CHART_DAYS as usize);
+        assert_eq!(all.days.last().unwrap().counts.calls, 8);
+        assert_eq!(all.daily_routes[0].date, "2010-01-01");
+    }
 
     #[test]
     fn today_returns_observed_hours_without_allocating_legacy_daily_rows() {

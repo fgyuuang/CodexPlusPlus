@@ -9,11 +9,12 @@ use codex_plus_core::gateway::apply::{
 };
 use codex_plus_core::gateway::store::{
     AgentBinding, ClaudeRoleModels, DefaultModelSelection, GatewayStore, GroupMember, GroupMode,
-    GroupSticky,
+    GroupSticky, scope_extension_provider_manager_for_tests,
 };
 use codex_plus_core::settings::{BackendSettings, RelayMode, RelayProfile, RelayProtocol};
 use codex_plus_core::tools::ToolId;
 use codex_plus_core::tools::claude::{self, ClaudeContext, ClaudeProvider, GATEWAY_PROVIDER_ID};
+use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
 
 struct Fixture {
@@ -120,6 +121,47 @@ fn fixture(port: u16) -> Fixture {
     Fixture { _temp: temp, ctx }
 }
 
+fn isolated_extension_providers(root: &std::path::Path) -> impl Drop + use<> {
+    scope_extension_provider_manager_for_tests(UserScriptManager::new(
+        root.join("builtin"),
+        root.join("user_scripts"),
+        root.join("user_scripts.json"),
+    ))
+}
+
+#[test]
+fn extension_provider_scope_uses_fixture_and_restores_outer_scope() {
+    let fixture = fixture(29524);
+    let root = fixture._temp.path().join("extensions");
+    let _outer = isolated_extension_providers(&root.join("empty"));
+    let package = root.join("user_scripts/test-provider");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("codexpp.json"),
+        json!({
+            "id": "test-provider", "name": "Test provider",
+            "providers": [{"id": "fixture", "baseUrl": "http://127.0.0.1:9000/v1", "models": ["fixture-model"]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let runtime = || {
+        fixture
+            .ctx
+            .gateway
+            .load()
+            .unwrap()
+            .with_extension_providers()
+    };
+    {
+        let _inner = isolated_extension_providers(&root);
+        let runtime = runtime();
+        assert_eq!(runtime.providers.len(), 2);
+        assert!(runtime.provider("fixture").is_some());
+    }
+    assert_eq!(runtime().providers.len(), 1);
+}
+
 fn deepseek_input() -> ProviderInput {
     ProviderInput {
         name: "DeepSeek".into(),
@@ -143,7 +185,8 @@ fn deepseek_input() -> ProviderInput {
 /// 它服务的模型（单家那份和多家自动组）元数据都写 supports_search_tool=false。
 #[test]
 fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
-    let Fixture { ctx, .. } = fixture(29523);
+    let Fixture { ctx, _temp } = fixture(29523);
+    let _extensions = isolated_extension_providers(_temp.path());
     let kimi = ProviderInput {
         name: "Kimi".into(),
         base_url: "https://api.moonshot.cn/v1".into(),
@@ -201,14 +244,18 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
     // deepseek-v4-pro 由 DeepSeek 和 Kimi 两家服务，是自动组入口；kimi-k3 只有 Kimi 一家。
     assert!(object.contains_key("deepseek-v4-pro"), "{object:?}");
     assert!(object.contains_key("kimi-k3"), "{object:?}");
-    // Kimi 不认 tool_search：它名下每个模型的元数据都带 supports_search_tool=false。
-    for (key, entry) in object {
+    // Kimi 不认 tool_search：其模型和包含它的自动组都必须关闭。
+    for key in ["kimi-k3", "deepseek-v4-pro"] {
         assert_eq!(
-            entry["supports_search_tool"],
+            object[key]["supports_search_tool"],
             json!(false),
             "{key} 应由 Kimi 上游关掉 tool_search"
         );
     }
+    assert_ne!(
+        object["deepseek-v4-flash"]["supports_search_tool"],
+        json!(false)
+    );
 }
 
 /// 直连模式的设置：只用于关闭网关时恢复 Grok 原来的供应商。
@@ -829,6 +876,7 @@ fn codex_catalog_preserves_selected_and_legacy_default_models() {
         ("deepseek-v4-pro", false),
     ] {
         let fixture = fixture(57394);
+        let _extensions = isolated_extension_providers(fixture._temp.path());
         let ctx = &fixture.ctx;
         std::fs::create_dir_all(&ctx.codex_home).unwrap();
         ctx.settings
@@ -1246,6 +1294,7 @@ fn disabled_selected_default_refreshes_and_recovers_when_enabled() {
 
     let _state = crate::common::IsolatedTestState::new();
     let fixture = fixture(57394);
+    let _extensions = isolated_extension_providers(fixture._temp.path());
     let ctx = &fixture.ctx;
     create_provider(
         &ctx.gateway,
@@ -1917,6 +1966,7 @@ fn invalid_default_without_fallback_leaves_agent_config_unchanged() {
 
     let _state = crate::common::IsolatedTestState::new();
     let fixture = fixture(57394);
+    let _extensions = isolated_extension_providers(fixture._temp.path());
     let ctx = &fixture.ctx;
     let mut selected = binding();
     selected.model = "deepseek/deepseek-v4-pro".into();
@@ -3452,6 +3502,7 @@ fn disabled_group_refreshes_live_agent_configs_and_goal_catalog() {
 #[test]
 fn empty_binding_keeps_qualified_provider_model_when_its_namesake_group_is_disabled() {
     let fixture = fixture(57392);
+    let _extensions = isolated_extension_providers(fixture._temp.path());
     let ctx = &fixture.ctx;
     std::fs::create_dir_all(&ctx.codex_home).unwrap();
     let mut settings = BackendSettings::default();

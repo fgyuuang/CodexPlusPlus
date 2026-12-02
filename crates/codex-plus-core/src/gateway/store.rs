@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::settings::RelayProfile;
 use crate::tools::ToolId;
+use crate::user_scripts::UserScriptManager;
 
 const STORE_FILE: &str = "gateway.json";
 pub(crate) const NATIVE_CODEX_ACCOUNT_FALLBACK_NAME: &str = "当前登录账号";
@@ -799,6 +800,28 @@ impl Default for GatewaySettings {
     }
 }
 
+thread_local! {
+    static TEST_EXTENSION_PROVIDER_MANAGER: std::cell::RefCell<Option<UserScriptManager>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 只覆盖当前测试线程上的拓展供应商来源，不读取用户安装的拓展。
+#[doc(hidden)]
+pub fn scope_extension_provider_manager_for_tests(manager: UserScriptManager) -> impl Drop {
+    struct Scope(
+        Option<UserScriptManager>,
+        std::marker::PhantomData<std::rc::Rc<()>>,
+    );
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            TEST_EXTENSION_PROVIDER_MANAGER.with(|manager| manager.replace(self.0.take()));
+        }
+    }
+
+    let previous = TEST_EXTENSION_PROVIDER_MANAGER.with(|slot| slot.replace(Some(manager)));
+    Scope(previous, std::marker::PhantomData)
+}
+
 impl GatewaySettings {
     pub fn provider(&self, id: &str) -> Option<&GatewayProvider> {
         self.providers
@@ -889,6 +912,9 @@ impl GatewaySettings {
     ///
     /// 网关每个请求都会走到这里：扫描结果缓存 3 秒，拓展配置变化时立即刷新。
     pub fn with_extension_providers(self) -> Self {
+        if let Some(manager) = TEST_EXTENSION_PROVIDER_MANAGER.with(|slot| slot.borrow().clone()) {
+            return self.with_extension_providers_from(&manager);
+        }
         type Cached = (
             std::time::Instant,
             PathBuf,
