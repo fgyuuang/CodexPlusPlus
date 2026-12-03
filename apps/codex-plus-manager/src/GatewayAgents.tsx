@@ -1002,7 +1002,6 @@ export function ModelList({
     const all = withOwnSection(pickerSections(payload, query, avatarOf, exclude, skipGroup, sectionOnly, Boolean(ownSection && (!sectionOnly || sectionOnly === "own")), native), ownSection);
     // custom 已在生成时限定目标供应商。
     if (sectionOnly) return all.filter((section) => section.key === sectionOnly || section.key === "custom");
-    if (sectionOnly && sectionOnly !== "custom") return all.filter((section) => section.key === sectionOnly);
     if (!favoritesOnly) return all;
     // 收藏的是池里的模型；Agent 自带的同名模型不算。
     return all

@@ -1067,9 +1067,10 @@ describe("renderer injection header compatibility", () => {
     const end = renderer.indexOf("\n  function modelResponseHasPagination", start);
     assert.ok(start >= 0 && end > start);
     const listeners = new Map<string, (event: { data: unknown }) => void>();
+    let registrations = 0;
     let first = 0, second = 0;
     const runtime = { patchMcp: () => { first += 1; } };
-    const fakeWindow = { addEventListener: (type: string, listener: (event: { data: unknown }) => void) => listeners.set(type, listener),
+    const fakeWindow = { addEventListener: (type: string, listener: (event: { data: unknown }) => void) => { registrations += 1; listeners.set(type, listener); },
       __codexPlusModelCatalogRuntime: runtime, __codexPlusModelMessagePatchInstalled: "" };
     const install = new Function("window", "codexModelCatalogRuntime",
       `${renderer.slice(start, end)}\nreturn patchAppServerModelMessages;`);
@@ -1080,7 +1081,8 @@ describe("renderer injection header compatibility", () => {
     listeners.get("message")!({ data: {} });
     assert.equal(first, 1);
     assert.equal(second, 1);
-    assert.equal(listeners.size, 2, "reinjection must reuse the installed listeners");
+    assert.deepEqual([...listeners.keys()].sort(), ["click", "codex-message-from-view", "message"]);
+    assert.equal(registrations, 3, "reinjection must reuse the installed listeners");
     assert.doesNotMatch(renderer.slice(start, end), /Object\.defineProperty\(MessageEvent\.prototype/);
   });
 
@@ -1303,11 +1305,12 @@ describe("renderer injection header compatibility", () => {
     assert.match(renderer, /document\.getElementById\(codexPlusRailSponsorId\)\?\.remove\(\);/);
     assert.match(renderer, /id: codexPlusRailNavId, label: "Codex\+\+"/);
     assert.match(renderer, /id: codexPlusRailExtensionsId, label: "拓展"/);
-    const manager = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
-    assert.match(manager, /id: "recommendations"/);
+    const routes = await readFile(new URL("./route-aliases.ts", import.meta.url), "utf8");
+    const manager = await readFile(new URL("./ExtensionsPage.tsx", import.meta.url), "utf8");
+    assert.match(routes, /recommendations: "home"/);
     assert.match(manager, /<CuratedPackagesSection/);
     // 保留旧页面的选中态兼容映射。
-    assert.match(renderer, /\[codexPlusRailSponsorId, "sponsor"\],/);
+    assert.match(renderer, /\[codexPlusRailSponsorId, \["sponsor"\]\],/);
     assert.match(renderer, /if \(tab === codexPlusSponsorTab\) return "sponsor";/);
 
     // 弹窗里的 tab 条已随入口外移删除，不该再有残留。
@@ -3732,10 +3735,11 @@ describe("quota-stop native resume", () => {
   });
 
   it("is exposed as a default-on Codex enhancement toggle", async () => {
-    const app = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+    const app = await readFile(new URL("./ExtensionsPage.tsx", import.meta.url), "utf8");
+    const settings = await readFile(new URL("../../../crates/codex-plus-core/src/settings.rs", import.meta.url), "utf8");
     const renderer = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
 
-    assert.match(app, /codexAppQuotaResume: true,/);
+    assert.match(settings, /codex_app_quota_resume: true,/);
     const catalog = JSON.parse(await readFile(settingsCatalogUrl, "utf8"));
     const item = catalog.items.find((value: { key: string }) => value.key === "codexAppQuotaResume");
     assert.deepEqual(item?.surfaces, ["codex"]);

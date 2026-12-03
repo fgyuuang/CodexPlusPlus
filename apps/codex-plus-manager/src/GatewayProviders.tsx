@@ -1765,14 +1765,14 @@ function ImportDialog({
                   <Avatar name={item.name} size="sm" />
                   <span>
                     <strong>{maskAccountName(item.name)}</strong>
-                    <small>{item.id.startsWith("local-account:") ? t("引用本地账号库，保留登录；凭据统一刷新，不复制 token") : t("不能复制：两边共用登录会互相把对方刷失效，需要在网关里单独登录一次")}</small>
+                    <small>{item.id.startsWith("local-account:") ? t("引用本地账号库，保留登录；凭据统一刷新，不复制 token") : t("不能复制：两边共用登录会互相把对方刷失效，需要在本地服务里单独登录一次")}</small>
                   </span>
                   {item.id.startsWith("local-account:") ? (
                     <button className="gw-text-button strong" disabled={busy !== null || Boolean(payload?.pool.some((entry) => entry.source === `official-account:${item.id.slice("local-account:".length)}`))} onClick={async () => {
                       if (await run("import:official-account", "import_gateway_providers", { items: [{ source: "official-account", id: item.id.slice("local-account:".length) }], skipAgents }, t("接入本地官方账号"))) onClose();
                     }} type="button">{t("接入本地账号")}</button>
                   ) : chatgptLoggedIn ? (
-                    <em className="gw-import-badge">{t("网关已登录 ChatGPT")}</em>
+                    <em className="gw-import-badge">{t("本地服务已登录 ChatGPT")}</em>
                   ) : (
                     <button className="gw-text-button strong" disabled={busy !== null} onClick={onLogin} type="button">{t("去登录")}</button>
                   )}

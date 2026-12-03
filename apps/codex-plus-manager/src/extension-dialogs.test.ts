@@ -36,7 +36,7 @@ test("社区拓展不能替换已装的官方 / 精选版本时，安装确认�
   assert.match(body, /const blocked = Boolean\(prepared\.conflict && prepared\.conflict\.source === "github" && prepared\.conflict\.channel\s*&& prepared\.conflict\.channel !== "community" && prepared\.channel === "community"\);/);
   assert.match(body, /\{blocked \? \(\n\s*<Button onClick=\{onCancel\} variant="secondary">\{t\("关闭"\)\}<\/Button>\n\s*\) : \(/);
   const backend = read("../../../crates/codex-plus-core/src/extension_discovery.rs");
-  assert.match(backend, /if channel == CHANNEL_COMMUNITY \{\s*if let Some\(existing\) = state\.installs\.get\(&id\)\.filter\(\|record\| record\.channel != CHANNEL_COMMUNITY\)/);
+  assert.match(backend, /if channel == CHANNEL_COMMUNITY \{\s*if let Some\(existing\) = state\s*\.installs\s*\.get\(&id\)\s*\.filter\(\|record\| record\.channel != CHANNEL_COMMUNITY\)/);
 });
 
 test("「版本已存在」按后端的 errorCode 判断，不匹配中文错误文案", () => {

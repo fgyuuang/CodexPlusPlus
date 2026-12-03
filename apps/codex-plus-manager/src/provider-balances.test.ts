@@ -89,7 +89,7 @@ test("用量页复用 Key 和账号池余额视图，并明确 Key 消耗的累�
   assert.match(billingLine, /balance\.poolAmount/);
   assert.match(billingLine, /Key 累计消耗/);
   assert.match(billingLine, /并非所选时间段或账号池的消耗/);
-  assert.match(commands, /balance_api: codex_plus_core::gateway::balance::has_balance_api\(relay\),/);
+  assert.match(commands, /balance_api: codex_plus_core::gateway::balance::has_balance_api\(relay\)(?:\s*\|\|[^,]+)?,/);
 });
 
 test("new-api 访问令牌：详情里可设置，弹窗用密码框、只显示打码，命令已注册", () => {

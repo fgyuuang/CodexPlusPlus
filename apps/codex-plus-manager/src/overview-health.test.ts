@@ -60,10 +60,10 @@ test("settings exposes reviewed configuration export and draft import", () => {
 
 test("entrypoint management remains an explicit local maintenance action", () => {
   const entry = functionSource("App");
-  assert.match(entry, /install_entrypoints/);
-  assert.match(entry, /uninstall_entrypoints/);
-  assert.match(entry, /installEntrypoints/);
-  assert.match(entry, /uninstallEntrypoints/);
+  const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  assert.match(entry, /call<InstallResult>\("repair_shortcuts"\)/);
+  assert.match(lib, /commands::repair_shortcuts,/);
+  assert.match(functionSource("MaintenanceScreen"), /<MenuItem onClick=\{\(\) => void actions\.repairShortcuts\(\)\}>/);
 });
 
 test("maintenance drives login startup and auto-takeover with switches", () => {

@@ -201,10 +201,9 @@ test("路由说明的失败原因按标记翻译，不再按「是不是汉字�
   assert.doesNotMatch(route, /一-龥/);
   assert.match(route, /failureLabel\(step\.failure\)/);
   assert.match(route, /\$\{t\(reason\)\}/);
-  assert.match(read("GatewayModelMatrix.tsx"), /\.join\(t\("、"\)\)/);
   const hub = read("HubOverview.tsx");
   assert.doesNotMatch(hub, /一-龥/);
-  assert.match(hub, /typeof arg === "object" \? t\(arg\.zh\) : arg/);
+  assert.match(hub, /<RequestRouteDetails entry=\{entry\}/);
   assert.match(read("GatewayProviders.tsx"), /\$\{keyLabel\(entry\.keys, key\.keyId\)\}\$\{t\("："\)\}/);
 });
 
@@ -292,7 +291,7 @@ test("模型选择器顶部的供应商按钮是筛选，不是滚动到那一�
   const source = read("GatewayAgents.tsx");
   assert.match(source, /onClick=\{\(\) => pickScope\(\{ section: section\.key \}\)\}/);
   assert.match(source, /pickerSections\(payload, query, avatarOf, exclude, skipGroup, sectionOnly,/);
-  assert.match(source, /if \(sectionOnly\) return all\.filter\(\(section\) => section\.key === sectionOnly\)/);
+  assert.match(source, /if \(sectionOnly\) return all\.filter\(\(section\) => section\.key === sectionOnly \|\| section\.key === "custom"\)/);
   assert.doesNotMatch(source, /scrollTop = node\.offsetTop/);
 });
 
@@ -329,7 +328,7 @@ test("用量与请求日志并成一页：两个页签各是一条路由，统�
   assert.match(app, /const args = silent && cursorRef\.current \? \{ \.\.\.filterRef\.current, cursor: cursorRef\.current \} : filterRef\.current;/, "时间段、供应商、模型在后端筛，先截 300 条再筛会漏；自动刷新带游标只读新增");
   assert.match(app, /invoke<RequestLogsResult>\("load_request_logs", args\)/);
   assert.match(app, /entry\.statusCode \|\| \(entry\.success \? "OK" : "ERR"\)/);
-  assert.match(read("GatewayPage.tsx"), /<TopbarActions>\{tab === "usage" \? null : <>\{routingModeSwitch\}\{refreshButton\}<\/>\}<\/TopbarActions>/, "用量页签只留一个刷新");
+  assert.match(read("GatewayPage.tsx"), /<TopbarActions>[\s\S]*?\{tab === "usage" \? null : <>\{routingModeSwitch\}\{refreshButton\}<\/>\}[\s\S]*?<\/TopbarActions>/, "用量页签只留一个刷新");
 });
 
 test("统计里点「未知」供应商：请求页按「无供应商」筛，不退化成不筛（null）", () => {

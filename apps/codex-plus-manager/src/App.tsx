@@ -1,3 +1,4 @@
+import { restoreAgentFocusFromSettings } from "./agent-focus-store";
 import { LocalOfficialAccountsScreen, type OfficialAccount, type OfficialAccountsResult, type OfficialAccountActions, type OfficialLoginSessionResult } from "./LocalOfficialAccountsScreen";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
@@ -589,6 +590,9 @@ export function App() {
   const [localOfficialAccountsOpen, setLocalOfficialAccountsOpen] = useState(false);
   const [officialAccounts, setOfficialAccounts] = useState<OfficialAccountsResult | null>(null);
   const [settingsForm, setSettingsForm] = useState<BackendSettings>({ ...defaultSettings });
+  useEffect(() => {
+    restoreAgentFocusFromSettings(settingsForm.managerAgentFocus);
+  }, [settingsForm.managerAgentFocus]);
   // 左侧 Agent 切换栏的数据源。后端是唯一事实来源，不落 localStorage —— 多窗口
   // 同时开着时才不会各说各话。
   const [toolEntries, setToolEntries] = useState<ToolEntry[]>([]);

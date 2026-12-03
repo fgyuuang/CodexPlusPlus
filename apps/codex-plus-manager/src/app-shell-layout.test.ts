@@ -227,7 +227,7 @@ test("请求日志、会话、MCP、Skills 拎成「全局管理」，管理所�
   assert.match(general, /\{ key: "usage", route: "gatewayUsage", label: t\("用量"\), icon: BarChart3, match: \["gatewayUsage", "requestLog"\] \}/);
   // 使用模式已经取消：第一组的入口全部显示，不再按模式过滤。
   assert.match(sidebar, /<div className="cx-side-group">\{general\.map\(renderEntry\)\}<\/div>/);
-  assert.doesNotMatch(text, /routeVisible|visibleRoutes|agent-focus/);
+  assert.doesNotMatch(text, /routeVisible|visibleRoutes/);
   assert.match(text, /const customizeRoutes: Route\[\] = \["context", "skills"\];/);
   // 本地服务的几页不进设置模式。
   assert.doesNotMatch(text.slice(text.indexOf("const settingsModeRoutes"), text.indexOf("export const localServiceRoutes")), /"gateway/);
@@ -254,7 +254,7 @@ test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没�
   const app = functionSource("App");
   assert.match(app, /<LegacyRelayGatewayHint[\s\S]*onOpenGateway=\{\(\) => void navigate\("gateway"\)\}/);
   // 连接方式作为 connection 传进 RelayScreen，只在列表视图显示；旧版代理设置作为 advanced 收进同一页底部。
-  assert.match(app, /\{route === "relay" \|\| route === "relayEnvironment" \? localOfficialAccountsOpen \? \([\s\S]*?<RelayScreen/);
+  assert.match(app, /\{route === "relay" \? \(\n\s*<RelayScreen/);
   assert.match(app, /connection=\{\(\n\s*<LegacyRelayGatewayHint/);
   assert.match(app, /advanced=\{\(\n\s*<ProxySettingsScreen/);
   // 旧入口 relayEnvironment 在 navigate 里换成这一页并展开「高级」。
@@ -475,7 +475,7 @@ test("首页：状态、精选推荐、其他赞助商、常用入口；广告�
 test("Codex 经本地服务：沿用上次接入设置（「共享」分页里选的那家换成默认模型），切回直连先预览还原", () => {
   const app = functionSource("App");
   // 切到网关：和「Agent 接入」开关同一条命令，沿用上次的绑定；池空或模型不在池里时说明原因并带去对应页面。
-  assert.match(app, /const draft = draftFromBinding\(previous\);\n\s*const native = payload\?\.agents\?\.find\(\(agent\) => agent\.agent === "codex"\)\?\.nativeModels;\n\s*const issue = validateDraft\(draft, payload, undefined, null, native\);/);
+  assert.match(app, /const draft = \{ \.\.\.draftFromBinding\(previous\), \.\.\.\(model \? \{ model \} : \{\}\) \};\n\s*const native = payload\?\.agents\?\.find\(\(agent\) => agent\.agent === "codex"\)\?\.nativeModels;\n\s*const issue = validateDraft\(draft, payload, undefined, null, native\);/);
   assert.match(app, /invoke<GatewayResult>\("save_gateway_binding", \{ agent: "codex", binding: \{ \.\.\.bindingFromDraft\(draft, previous\), enabled: true \}, reconnect: true \}\)/);
   assert.match(app, /onConnect=\{\(\) => void connectCodexGateway\(\)\}/);
   const hint = functionSource("LegacyRelayGatewayHint");

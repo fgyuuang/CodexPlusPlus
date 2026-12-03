@@ -5,11 +5,12 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const appText = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
-const app = ts.createSourceFile("App.tsx", appText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const sources = ["RelayScreen", "LocalOfficialAccountsScreen"].map((name) =>
+  ts.createSourceFile(name + ".tsx", readFileSync(new URL("./" + name + ".tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX));
 const names = ["RelayScreen", "LocalOfficialAccountsScreen"];
-const functions = app.statements.filter((node): node is ts.FunctionDeclaration =>
-  ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""));
-const source = functions.map((node) => node.getText(app)).join("\n");
+const functions = sources.flatMap((file) => file.statements.filter((node): node is ts.FunctionDeclaration =>
+  ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? "")));
+const source = functions.map((node) => node.getText().replace(/^export /, "")).join("\n");
 const code = ts.transpileModule(source, {
   compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: "jsx", target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -28,6 +29,16 @@ function harness() {
     React: { Fragment: "fragment" },
     useState: (initial: any) => [typeof initial === "function" ? initial() : initial, () => {}],
     useRef: (current: any) => ({ current }), useEffect: () => {},
+    useMemo: (make: () => unknown) => make(),
+    useCallback: (fn: unknown) => fn,
+    RelayProfileLinkContext: { Provider: "RelayProfileLinkProvider" },
+    useShowOtherAgents: () => [true, () => {}],
+    useGatewayPayload: () => null,
+    makeRun: () => () => {},
+    publishGatewayPayload: () => {},
+    entriesForPage: () => [],
+    buildCodexUnifiedProviders: () => [],
+    defaultOfficialExperience: { accountScheduleOrder: [] },
     normalizeSettings: (settings: any) => settings,
     relayProviderView: (profile: any) => profile.view ?? "direct",
     useCodexPoolLink: () => ({ pending: [], importing: null }),
@@ -63,12 +74,11 @@ test("网关连接页保留登录和供应商池跳转，打开页面不再查�
   const nodes = elements(tree);
   assert.equal(tree.props.className, "mg-page relay-management-page cx-page cx-codex-connection-page");
   assert.ok(nodes.some((node) => node.type === "NativeAuthControl"));
-  assert.ok(nodes.some((node) => node.type === "CxEmpty" && node.props.title === "Codex 正由 Codex++ 网关接管"));
-  assert.ok(!nodes.some((node) => node.type === "RelayProfileList"));
+  assert.ok(nodes.some((node) => node.type === "CodexProviderList" && node.props.mode === "aggregate"));
+  assert.ok(nodes.some((node) => node.type === "CodexModelGroupsSection"));
   assert.ok(!nodes.some((node) => node.props.className?.includes("relay-section-tabs")));
   assert.deepEqual(h.calls, []);
-  nodes.find((node) => node.type === "button" && node.children.includes("打开供应商池"))!.props.onClick();
-  assert.deepEqual(h.calls, ["pool"]);
+  assert.ok(tree.children.includes("gateway-connection-control"));
   assert.ok(!/CliproxyPanel|NewapiPanel|本地服务旧版兼容入口/.test(appText));
   assert.ok(!/call<[^>]+>\("(?:cliproxy_|newapi_)/.test(appText));
 });
@@ -77,7 +87,7 @@ test("直连供应商和高级开关仍使用完整设置，关闭配置切换�
   const h = harness();
   const direct = { ...h.form, activeRelayId: "legacy-api" };
   const tree = h.context.RelayScreen({ form: direct, actions: h.actions, onFormChange() {} });
-  const nodes = elements(tree), list = nodes.find((node) => node.type === "RelayProfileList")!;
+  const nodes = elements(tree), list = nodes.find((node) => node.type === "CodexProviderList")!;
   assert.equal(list.props.form, direct);
   assert.equal(list.props.form.relayProfiles.length, 2);
   assert.ok(nodes.some((node) => node.type === "NativeAuthControl"));
@@ -102,7 +112,7 @@ test("官方账号库独立管理和返回入口可用，仍由原设置保存�
   assert.equal(h.saved[0], h.form);
   nodes.find((node) => node.type === "button" && node.children.includes("返回供应商池"))!.props.onClick();
   assert.deepEqual(h.calls, ["back"]);
-  assert.match(appText, /if \(navigation.section === "official"\) await refreshOfficialAccounts\(true\)/);
+  assert.match(appText, /onOpenLocalOfficialAccounts=\{\(\) => \{\s*setLocalOfficialAccountsOpen\(true\);\s*void refreshOfficialAccounts\(true\);/);
 });
 
 test("供应商池仅在存在本地官方账号引用时提供管理入口", () => {
@@ -115,8 +125,8 @@ test("供应商池仅在存在本地官方账号引用时提供管理入口", ()
   const h = harness();
   const globals = h.context;
   const memo = { payload: { pool: [] as any[], agents: [], helperRunning: true }, tab: "providers" };
-  Object.assign(globals, { memo, makeRun: () => () => {}, GatewayNavContext: { Provider: "Provider" },
-    TopbarActions: "TopbarActions", RefreshCw: "RefreshCw", ProvidersView: "ProvidersView", UsageView: "UsageView" });
+  Object.assign(globals, { memo, LIVE_REFRESH_MS: 3000, IDLE_REFRESH_MS: 15000, useGatewayState: () => ({ payload: memo.payload, error: null }), makeRun: () => () => {}, GatewayNavContext: { Provider: "Provider" },
+    TopbarActions: "TopbarActions", RefreshCw: "RefreshCw", ProvidersView: "ProvidersView", UsageView: "UsageView", GatewayView: "GatewayView", AlertTriangle: "AlertTriangle" });
   vm.runInContext(js, globals);
   const render = (tab: string, callback: any = () => h.calls.push("library")) => elements(globals.GatewayPage({
     tab, notify() {}, onOpenLocalOfficialAccounts: callback,
