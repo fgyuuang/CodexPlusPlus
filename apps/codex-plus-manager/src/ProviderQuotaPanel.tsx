@@ -102,10 +102,12 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   const series = [...windows].sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity)).map((window, index) => {
     const minutes = window.windowMinutes;
     const cycle = quotaCycle(history, window, quota?.updatedAtMs ?? 0, now);
+    const current = quota?.windows.find(item => item.windowMinutes === minutes);
     return {
       key: minutes ?? -1, tone: index % 5, cycle, minutes,
       name: windowName(window),
       last: cycle.points.at(-1),
+      fresh: Boolean(quota && current && quotaPercentLeft(quota, current, now, age) !== null),
       trend: quotaTrend(cycle.points, minutes, now, quota, age),
       pace: quotaPace(quota, minutes, now, age),
     };
@@ -126,7 +128,7 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   const end = Math.max(...visible.map(item => item.cycle.end));
   const short = !focused && visible.length > 1 ? visible.find(item =>
     item.cycle.current?.fullAt !== undefined && item.cycle.current.fullAt <= now && item.cycle.end > now) : undefined;
-  const shortStart = short?.cycle.current?.fullAt;
+  const shortStart = short?.cycle.start;
   const band = short && shortStart !== undefined ? { start: shortStart, end: short.cycle.end } : undefined;
   const scale = quotaTimeScale(start, end, band);
   const x = (ms: number) => 2 + 476 * scale.position(ms);
@@ -158,9 +160,9 @@ function QuotaChart({ entry, history, windows, now }: { entry: GatewayPoolEntry;
   };
   return <div className="gw-quota-trend">
     <div className="gw-quota-meters">
-      {series.map(({ key, tone, name, last, pace }) => <div className="gw-quota-meter" data-series={key} data-tone={tone} key={key}>
-        <div><span><i />{name}</span><strong>{last ? tf("剩余 {0}%", [percent(100 - last.usedPercent)]) : t("未知")}</strong></div>
-        <div className="gw-account-progress" aria-hidden="true"><i style={{ width: `${last ? 100 - last.usedPercent : 0}%` }} /></div>
+      {series.map(({ key, tone, name, last, pace, fresh }) => <div className="gw-quota-meter" data-series={key} data-tone={tone} key={key}>
+        <div><span><i />{name}</span><strong>{last && fresh ? tf("剩余 {0}%", [percent(100 - last.usedPercent)]) : t(last ? "待刷新" : "未知")}</strong></div>
+        <div className="gw-account-progress" aria-hidden="true"><i style={{ width: `${last && fresh ? 100 - last.usedPercent : 0}%` }} /></div>
         <small>{last?.resetsAtMs ? `${t("重置")} ${quotaDate(last.resetsAtMs)}` : t("未提供重置时间")}
           {pace != null && ` · ${Math.abs(pace) < 1 ? t("接近匀速基线") : tf(pace > 0 ? "比匀速基线多用 {0} 个百分点" : "比匀速基线少用 {0} 个百分点", [percent(Math.abs(pace))])}`}</small>
       </div>)}

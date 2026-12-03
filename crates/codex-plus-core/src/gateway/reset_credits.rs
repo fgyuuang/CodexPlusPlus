@@ -334,6 +334,12 @@ impl Redemption {
 
     /// 记下确定结果并结束未确认操作；`Unknown` 保留同一标识等下次重试。
     fn finish(&mut self, outcome: ConsumeOutcome) -> anyhow::Result<()> {
+        if !self.fresh
+            && let ConsumeOutcome::Rejected(status) = outcome
+        {
+            // 拒绝本次核实请求不能证明第一次消费未发生。
+            anyhow::bail!("核实请求被拒绝（HTTP {status}），上次重置结果仍未知；请稍后重试");
+        }
         if !outcome.settled() {
             return Ok(());
         }
@@ -652,6 +658,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn upstream_time_parser_handles_offsets_and_invalid_dates() {
+        for text in ["1970-01-01T00:00:01Z", "1970-01-01T08:00:01+08:00"] {
+            assert_eq!(epoch_ms(Some(&json!(text))), Some(1_000));
+        }
+        assert_eq!(
+            epoch_ms(Some(&json!("1970-01-01T00:00:01.125Z"))),
+            Some(1_125)
+        );
+        assert_eq!(epoch_ms(Some(&json!("invalid"))), None);
+        assert_eq!(epoch_ms(Some(&json!(0))), None);
+        assert_eq!(epoch_ms(None), None);
+    }
+
     fn card(id: &str, status: &str, expires_at: Option<i64>) -> Value {
         json!({
             "id": id,
@@ -959,6 +979,42 @@ mod tests {
         );
         assert_eq!(outcome_of_code(Some("other")), ConsumeOutcome::Unknown);
         assert_eq!(outcome_of_code(None), ConsumeOutcome::Unknown);
+    }
+
+    #[tokio::test]
+    async fn rejected_verification_keeps_the_original_pending_id() {
+        let (url, server) = serve(vec![
+            None,
+            Some((429, json!({ "error": "slow down" }))),
+            Some((200, json!({ "code": "already_redeemed" }))),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let credential = test_credential();
+        let client = test_client();
+        let first = open_current(root.path(), &credential.account_id);
+        let request_id = first.request_id.clone();
+        assert!(
+            send_redemption(&client, &url, &credential, &first.request_id)
+                .await
+                .is_err()
+        );
+        drop(first);
+
+        let mut retry = open_current(root.path(), &credential.account_id);
+        let outcome = send_redemption(&client, &url, &credential, &retry.request_id)
+            .await
+            .unwrap();
+        assert_eq!(outcome, ConsumeOutcome::Rejected(429));
+        assert!(retry.finish(outcome).is_err());
+        drop(retry);
+
+        let mut retry = open_current(root.path(), &credential.account_id);
+        let outcome = send_redemption(&client, &url, &credential, &retry.request_id)
+            .await
+            .unwrap();
+        assert_eq!(outcome, ConsumeOutcome::AlreadyRedeemed);
+        retry.finish(outcome).unwrap();
+        assert_eq!(server.join().unwrap(), vec![request_id; 3]);
     }
 
     /// 没扣卡的确定结果（无卡、无需重置、4xx 拒绝）清掉未确认操作，且旧标识不再发出去。

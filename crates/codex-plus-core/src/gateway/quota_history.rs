@@ -29,7 +29,11 @@ fn database_path() -> std::path::PathBuf {
 
 fn scope_parts(relay: &RelayProfile) -> Option<(String, String)> {
     if crate::official_login::member_uses_official_login_transport(relay) {
-        return super::quota::official_quota_key(relay).map(|scope| ("official".into(), scope));
+        if super::official_accounts::is_reference(relay) {
+            return super::quota::official_quota_key(relay).map(|scope| ("official".into(), scope));
+        }
+        return crate::native_auth::account_scope(&relay.auth_contents)
+            .map(|scope| ("official".into(), scope));
     }
     if let Some(kind) = super::accounts::relay_account_kind(relay) {
         let field = match kind.as_str() {
@@ -75,7 +79,10 @@ fn writable(path: &Path) -> anyhow::Result<Connection> {
            observed INTEGER NOT NULL, reset INTEGER, used REAL NOT NULL,
            PRIMARY KEY (scope, minutes, bucket)
          ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS history_retention ON history_points (observed);",
+         CREATE INDEX IF NOT EXISTS history_retention ON history_points (observed);
+         CREATE TABLE IF NOT EXISTS quota_snapshots (
+           scope BLOB PRIMARY KEY, observed INTEGER NOT NULL, payload TEXT NOT NULL
+         ) WITHOUT ROWID;",
     )?;
     Ok(connection)
 }
@@ -106,6 +113,12 @@ fn write(path: &Path, scope: &(String, String), quota: &ProviderQuota) -> anyhow
     let mut connection = writable(path)?;
     let scope = fingerprint(&salt(&connection)?, scope);
     let transaction = connection.transaction()?;
+    transaction.execute(
+        "INSERT INTO quota_snapshots VALUES (?1, ?2, ?3)
+         ON CONFLICT(scope) DO UPDATE SET observed = excluded.observed, payload = excluded.payload
+         WHERE excluded.observed >= quota_snapshots.observed",
+        params![scope, quota.updated_at_ms, serde_json::to_string(quota)?],
+    )?;
     for observation in quota
         .windows
         .iter()
@@ -144,13 +157,17 @@ fn write(path: &Path, scope: &(String, String), quota: &ProviderQuota) -> anyhow
         "DELETE FROM history_points WHERE observed < ?1",
         [quota.updated_at_ms.saturating_sub(RETENTION_MS)],
     )?;
+    transaction.execute(
+        "DELETE FROM quota_snapshots WHERE observed < ?1",
+        [quota.updated_at_ms.saturating_sub(RETENTION_MS)],
+    )?;
     transaction.commit()?;
     Ok(())
 }
 
 #[cfg(not(test))]
 pub(super) async fn record_refresh(relay: &RelayProfile, quota: &ProviderQuota) {
-    if quota.windows.is_empty() {
+    if quota.windows.is_empty() && !quota.windows_complete {
         return;
     }
     let Some(scope) = scope_parts(relay) else {
@@ -160,17 +177,66 @@ pub(super) async fn record_refresh(relay: &RelayProfile, quota: &ProviderQuota) 
     let _ = tokio::task::spawn_blocking(move || write(&database_path(), &scope, &quota)).await;
 }
 
+fn latest(
+    path: &Path,
+    scope: &(String, String),
+    now: u64,
+) -> anyhow::Result<Option<ProviderQuota>> {
+    use rusqlite::OptionalExtension;
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_millis(100))?;
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'quota_snapshots')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let scope = fingerprint(&salt(&connection)?, scope);
+    let payload: Option<String> = connection
+        .query_row(
+            "SELECT payload FROM quota_snapshots WHERE scope = ?1 AND observed BETWEEN ?2 AND ?3",
+            params![scope, now.saturating_sub(RETENTION_MS), now],
+            |row| row.get(0),
+        )
+        .optional()?;
+    payload
+        .map(|value| serde_json::from_str(&value).map_err(Into::into))
+        .transpose()
+}
+
+pub(super) fn latest_for_relay(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQuota>> {
+    let Some(scope) = scope_parts(relay) else {
+        return Ok(None);
+    };
+    let path = database_path();
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    latest(&path, &scope, now)
+}
+
 fn read(path: &Path, scope: &(String, String), now: u64) -> anyhow::Result<Vec<QuotaObservation>> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::from_millis(100))?;
-    let scope = fingerprint(&salt(&connection)?, scope);
+    let salt = salt(&connection)?;
+    let legacy_scope = if scope.0 == "official" {
+        fingerprint(&salt, &(scope.0.clone(), format!("chatgpt:{}", scope.1)))
+    } else {
+        fingerprint(&salt, scope)
+    };
+    let scope = fingerprint(&salt, scope);
     let mut statement = connection.prepare(
         "SELECT minutes, observed, reset, used FROM history_points
-         WHERE scope = ?1 AND observed BETWEEN ?2 AND ?3
+         WHERE scope IN (?1, ?4) AND observed BETWEEN ?2 AND ?3
          ORDER BY bucket DESC, minutes LIMIT 1536",
     )?;
     let observations = statement.query_map(
-        params![scope, now.saturating_sub(RETENTION_MS), now],
+        params![scope, now.saturating_sub(RETENTION_MS), now, legacy_scope],
         |row| {
             let minutes = row.get::<_, u64>(0)?;
             Ok(QuotaObservation {
@@ -230,5 +296,15 @@ mod tests {
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].used_percent, 11.0);
         assert!(read(&path, &first, RETENTION_MS + 3000).unwrap().is_empty());
+        let saved = latest(&path, &first, 3000).unwrap().unwrap();
+        assert_eq!(saved.updated_at_ms, 2000);
+        assert_eq!(saved.windows[0].used_percent, 11.0);
+        assert!(latest(&path, &other, 3000).unwrap().is_none());
+        assert!(latest(&path, &first, 1500).unwrap().is_none());
+        assert!(
+            latest(&path, &first, RETENTION_MS + 3000)
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -1,5 +1,11 @@
 .route-observatory { min-width: 0; container-type: inline-size; }
-.route-observatory .hub-routing-filters { margin-bottom: 10px; }
+.route-observatory .hub-routing-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.route-observatory .hub-routing-filters .cx-search { max-width: 100%; flex: 0 1 290px; min-width: 0; }
+.route-observatory .hub-routing-filters .cx-search input { min-width: 0; }
+.route-observatory .hub-routing-more { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.route-observatory .hub-routing-filters .hub-routing-more { margin-inline-start: auto; }
+.route-observatory .hub-routing-more:hover { color: hsl(var(--foreground)); }
+.route-observatory .hub-routing-more svg { width: 13px; height: 13px; }
 .route-observatory-jumps { display: flex; flex-wrap: wrap; gap: 4px; }
 .route-context-target { min-width: 0; scroll-margin-top: 8px; }
 .route-observatory-sidebar { min-width: 0; }

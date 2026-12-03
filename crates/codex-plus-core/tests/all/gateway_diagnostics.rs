@@ -53,6 +53,7 @@ fn fixture() -> Fixture {
             strip_image_generation_tool: None,
             subscription_policy: None,
             strip_responses_image_detail: None,
+            strip_responses_output_encrypted_content: None,
             disable_tool_search: None,
             custom_headers: None,
         },
@@ -123,6 +124,8 @@ fn activity(agent: &ToolId, time: u64, success: bool) -> ActivitySnapshot {
                 result: if success { "answered" } else { "failed" }.into(),
                 cooling_ms: None,
                 finished_at_ms: time,
+                context_window: None,
+                truncated: false,
                 elapsed_ms: 1,
                 context_window: None,
                 truncated: false,
@@ -187,12 +190,7 @@ fn every_generic_agent_is_verified_read_only_after_connecting() {
             );
         }
         enable_binding(&fixture.ctx, &agent, binding()).unwrap();
-        let gateway = fixture
-            .ctx
-            .gateway
-            .load()
-            .unwrap()
-            .with_extension_providers();
+        let gateway = fixture.ctx.gateway.load().unwrap().with_extension_providers();
         let before = snapshot(&fixture.home);
         let result = inspect(
             &fixture.ctx,

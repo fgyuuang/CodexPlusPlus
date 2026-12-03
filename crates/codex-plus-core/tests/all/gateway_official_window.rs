@@ -81,15 +81,9 @@ fn official_members_use_native_cache_windows_but_explicit_windows_win() {
         "{only_official:?}"
     );
 
-    // 用户在供应商池里显式设的窗口优先。
-    let explicit = lines(&gateway(
-        vec![official()],
-        json!({ "gpt-6.1-sol": 300_000 }),
-    ));
-    assert!(
-        explicit.contains(&"gpt-6.1-sol[300000]".to_string()),
-        "{explicit:?}"
-    );
+    // 用户在共享供应商里显式设的窗口优先。
+    let explicit = lines(&gateway(vec![official()], json!({ "gpt-6.1-sol": 300_000 })));
+    assert!(explicit.contains(&"gpt-6.1-sol[300000]".to_string()), "{explicit:?}");
 
     // 只发给中转的模型不套官方账号的窗口，照旧交给内置资料。
     let relay_only = lines(&gateway(vec![relay()], json!({})));

@@ -4,7 +4,7 @@ import { AppSelect } from "./AppSelect";
 import { CxEmpty } from "./cx-layout";
 import { agentName, groupDisplayName, maskAccountName, prettyModelName, usageProviderLabel, type GatewayPayload, type UsageRange, type UsageRouteDay, type UsageSummary } from "./gateway-model";
 import { getLanguage, t, tf } from "./i18n";
-import { openRequestLog, type RequestLogFocus } from "./UsageTabs";
+import { openRequestLog, requestLogAgent, type RequestLogFocus } from "./UsageTabs";
 import {
   CREDIT_METERS, FLOW_HEIGHT, USAGE_DIMENSIONS, calendarValue, heatLevel, matchUsageFilters, usageCalendar, usageFlow, visualDays, weekDay,
   type UsageCalendarDay, type UsageDimension, type UsageNode, type UsageVisualFilters, type UsageVisualMetric,
@@ -73,9 +73,9 @@ export function UsageVisuals({ summary, range, failed, codexOnly, payload }: {
 
   const labels = dimensionLabels();
   const allLabels = allDimensionLabels();
-  const canOpenLog = selectedRows.length > 0 && filters.agent !== "" && filters.agent !== "all" && filters.model !== "";
+  const canOpenLog = selectedRows.length > 0 && !date && (filters.agent === undefined || !!requestLogAgent(filters.agent)) && filters.model !== "";
   const logFocus: RequestLogFocus = {
-    agent: filters.agent, date, range, model: filters.model,
+    agent: requestLogAgent(filters.agent), range, model: filters.model,
     relayId: filters.providerId || undefined,
     relayLabel: filters.providerId ? names.providerId.get(filters.providerId) : undefined,
     relayUnknown: filters.providerId === "",

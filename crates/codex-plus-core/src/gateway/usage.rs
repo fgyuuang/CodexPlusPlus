@@ -313,6 +313,14 @@ impl UsageStore {
                 last: last.date.clone(),
             });
         }
+        if let (Some(first), Some(last)) =
+            (summary.daily_routes.first(), summary.daily_routes.last())
+        {
+            summary.observed_date_range = Some(UsageDateRange {
+                first: first.date.clone(),
+                last: last.date.clone(),
+            });
+        }
         for groups in [
             &mut summary.by_agent,
             &mut summary.by_provider,
@@ -606,17 +614,19 @@ pub struct UsageSummary {
     pub observed_date_range: Option<UsageDateRange>,
 }
 
+fn local_day_and_hour(timestamp_ms: u64) -> rusqlite::Result<(String, u8)> {
+    rusqlite::Connection::open_in_memory()?.query_row(
+        "SELECT date(?1 / 1000, 'unixepoch', 'localtime'), CAST(strftime('%H', ?1 / 1000, 'unixepoch', 'localtime') AS INTEGER)",
+        [i64::try_from(timestamp_ms).unwrap_or(i64::MAX)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
 /// 本地日期（`YYYY-MM-DD`）。
 pub fn local_day(timestamp_ms: u64) -> String {
-    i64::try_from(timestamp_ms)
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(|date| {
-            date.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d")
-                .to_string()
-        })
-        .unwrap_or_else(|| "1970-01-01".to_string())
+    local_day_and_hour(timestamp_ms)
+        .map(|(day, _)| day)
+        .unwrap_or_else(|_| "1970-01-01".to_string())
 }
 
 /// 日期加减天数。
@@ -677,16 +687,9 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
     } else {
         entry.started_at_ms
     };
-    if let Some(date) = i64::try_from(timestamp)
-        .ok()
-        .filter(|timestamp| *timestamp > 0)
-        .and_then(chrono::DateTime::from_timestamp_millis)
-    {
-        let local = date.with_timezone(&chrono::Local);
-        let day = local.format("%Y-%m-%d").to_string();
-        store.record_at(&day, Some(local.hour() as u8), row)
-    } else {
-        store.record(UNDATED_USAGE_DAY, row)
+    match local_day_and_hour(timestamp) {
+        Ok((day, hour)) => store.record_at(&day, (timestamp > 0).then_some(hour), row),
+        Err(_) => store.record("1970-01-01", row),
     }
 }
 
@@ -739,11 +742,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = UsageStore::at(dir.path().join(USAGE_FILE));
         let mut request = entry(Some("codex"), "relay", 30, 15, 10);
-        let local_day = local_day(request.timestamp_ms);
-        let local_hour = chrono::DateTime::from_timestamp_millis(request.timestamp_ms as i64)
-            .unwrap()
-            .with_timezone(&chrono::Local)
-            .hour() as u8;
+        let (local_day, local_hour) = local_day_and_hour(request.timestamp_ms).unwrap();
         let gateway = GatewaySettings::default();
 
         store
@@ -798,6 +797,8 @@ mod tests {
         cached: u64,
     ) -> RequestLogEntry {
         RequestLogEntry {
+            route: None,
+            context_summary: None,
             id: "id".to_string(),
             timestamp_ms: 1_790_000_000_000,
             started_at_ms: 0,
@@ -819,6 +820,7 @@ mod tests {
             attempt_details: Vec::new(),
             state: None,
             first_token_ms: None,
+            upstream_started_at_ms: None,
             estimated_output_tokens: None,
             phase: None,
             error: None,
@@ -827,6 +829,7 @@ mod tests {
                 input_tokens: input,
                 output_tokens: output,
                 cached_tokens: cached,
+                cached_tokens_known: true,
                 reasoning_tokens: 1,
                 workbuddy_credits: None,
                 cached_tokens_known: Some(true),
@@ -940,6 +943,8 @@ mod tests {
         let day = local_day(1_790_000_000_000);
         let mut gateway = GatewaySettings::default();
         gateway.providers.push(GatewayProvider {
+            linked_codex_relay: None,
+            owner: String::new(),
             enabled: true,
             source: String::new(),
             model_prices: Default::default(),
@@ -960,6 +965,7 @@ mod tests {
             newapi_access: None,
             subscription_policy: None,
             upstream_meta: Default::default(),
+            upstream_reasoning: None,
             auto_compact: Default::default(),
             relay: RelayProfile {
                 id: "ds".to_string(),
@@ -967,6 +973,7 @@ mod tests {
                 ..RelayProfile::default()
             },
             extra: Default::default(),
+            credentials: Default::default(),
         });
         let summary = store.summary(&day, Some(7), &gateway).unwrap();
         assert_eq!(summary.days.len(), 7);

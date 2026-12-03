@@ -21,6 +21,7 @@ pub static SPECS: &[AgentSpec] = &[AgentSpec {
             .unwrap_or_else(|| env.app_config().join("obsidian/obsidian.json"))
     },
     write,
+    preferences: super::Preferences::ReadOnly,
     hint: "接入所有已登记且启用 Claudian 的 Obsidian 仓库，只配置 Codex 后端。重载 Claudian 后新建 Codex 对话并刷新模型；旧对话与主 Codex 登录保留。断开可恢复原连接。WSL 后端请先改用本机 Codex CLI。",
 }];
 

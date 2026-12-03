@@ -149,3 +149,6 @@ button.usage-flow-node:hover { background: hsl(var(--accent)); color: hsl(var(--
 .usage-flow-node[data-stage="1"] { left: calc(52.667% + 3px); max-width: 24.8%; }
 .usage-flow-node[data-stage="2"] { left: calc(78.778% + 3px); max-width: calc(21.222% - 3px); }
 .usage-flow-node[aria-pressed="true"] { border-color: hsl(var(--brand-accent)); }
+
+.shell .gw-bar[data-future] .gw-bar-empty { opacity: .32; }
+.shell .gw-chart-coverage { margin: 8px 0 0; font-size: 11px; color: hsl(var(--muted-foreground)); }

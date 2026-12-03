@@ -11,7 +11,7 @@ import { RequestRouteDetails } from "./RequestRouteDetails";
 import { contextPercent, RoutingContext } from "./RoutingContext";
 import { RequestRowMetrics, RoutingExchange, RoutingPath, RoutingTotals } from "./RoutingSnapshot";
 import { groupRoutingRequests, isContextCompaction, requestContext, requestTime, routingSessionKey, selectRoutingRequest } from "./routing-session-model";
-import { openRequestLog } from "./UsageTabs";
+import { openRequestLog, requestLogAgent } from "./UsageTabs";
 import "./RoutingObservatory.css";
 
 const limit = 120;
@@ -24,7 +24,7 @@ const sessionName = (group: { title?: string; thread?: string }) => group.title 
 
 export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null }) {
   const scope = useAgentFocus();
-  const { entries, loaded } = useRequestFlow(3000, limit, true);
+  const { entries, loaded, failed } = useRequestFlow(3000, limit, true);
   const [view, setView] = useState<"sessions" | "requests">("requests");
   const [status, setStatus] = useState<"all" | keyof typeof statusLabel>("all");
   const [period, setPeriod] = useState<keyof typeof periodLabel>("recent");
@@ -111,8 +111,8 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
       } : undefined} />
       <RequestRouteDetails entry={entry} agent={agentName(flowAgent(entry))} hideUsage story
         groupLabel={payload?.groups.find(group => group.id === entry.route?.groupId)?.name}
-        exchange={<RoutingExchange entry={entry} onUsage={() => openRequestLog({ agent: flowAgent(entry), relayId: entry.relayId || undefined, model: entry.model || undefined, range: "all" })} />} />
-      <div className="route-context-target" ref={contextRef}><RoutingContext entry={entry} requests={timeline} onPick={pick} /></div>
+        exchange={<RoutingExchange entry={entry} onUsage={() => openRequestLog({ agent: requestLogAgent(flowAgent(entry)), relayId: entry.relayId || undefined, model: entry.model || undefined, range: "all" })} />} />
+      <div className="route-context-target"><RoutingContext entry={entry} requests={timeline} onPick={pick} /></div>
       {live.length > 1 && <div className="route-live-sessions" role="group" aria-label={t("各会话的上下文窗口")}>
         <h4>{t("各会话的上下文窗口")}</h4>
         <div>{live.map(({ group, newest, reading }) => <button type="button" key={group.key} aria-current={active.group.key === group.key} onClick={() => pick(newest, true)}>

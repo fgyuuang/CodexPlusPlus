@@ -4,15 +4,16 @@
 //!
 //! 两个来源：ChatGPT 后端每次响应都带的 `x-codex-*` 响应头，以及后台定期查询额度接口
 //! （ChatGPT `wham/usage`、Copilot `copilot_internal/user`、SuperGrok `billing`、套餐用量接口）。
-//! 只存在内存，重启后重新查；同一官方账号的不同供应商别名按身份作用域共享。
-//! 模型组「额度优先」按剩余额度排先后，供应商池在账号行上显示。
+//! 完整查询读数写入本地历史数据库，重启后按原始采样时间恢复。
+//! 同一官方账号的不同供应商别名按身份作用域共享。
+//! 模型组「额度优先」按剩余额度排先后，共享供应商在账号行上显示。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::gateway::store::{
@@ -26,7 +27,7 @@ const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
 const RETRY_AFTER_MS: u64 = 30_000;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaWindow {
     /// 窗口时长（分钟）：300 是 5 小时、10080 是每周；按月重置的额度（Copilot）为 None。
@@ -39,7 +40,7 @@ pub struct QuotaWindow {
     pub observed_at_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderQuota {
     pub windows: Vec<QuotaWindow>,
@@ -56,6 +57,7 @@ pub struct ProviderQuota {
 struct QuotaCache {
     readings: HashMap<String, ProviderQuota>,
     accounts: HashMap<String, String>,
+    restored: HashSet<String>,
 }
 
 fn cache() -> &'static Mutex<QuotaCache> {
@@ -134,33 +136,53 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
     if quota.windows.is_empty() && !quota.windows_complete {
         return;
     }
+    // 一家多个账号时按账号记（`<供应商 id>~<账号 id>`），第一个账号仍按供应商 id。
+    let credential = relay.credential_ref();
     if !crate::official_login::member_uses_official_login_transport(relay) {
-        record(&relay.id, quota);
+        record(&credential, quota);
         return;
     }
     let Some(key) = official_quota_key(relay) else {
         // An incomplete identity cannot safely inherit a previous occupant's reading.
-        forget(&relay.id);
+        forget_credential(&credential);
         return;
     };
     let mut cache = cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.insert(relay.id.clone(), key.clone());
-    cache.readings.remove(&relay.id);
+    cache.accounts.insert(credential.clone(), key.clone());
+    cache.readings.remove(&credential);
     insert_reading(&mut cache, key, quota);
 }
 
 pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
-    if !crate::official_login::member_uses_official_login_transport(relay) {
-        return get(&relay.id);
+    let credential = relay.credential_ref();
+    let key = if crate::official_login::member_uses_official_login_transport(relay) {
+        official_quota_key(relay).or_else(|| {
+            let resolved = crate::native_auth::resolve_profile_credentials(relay).ok()?;
+            official_quota_key(&resolved)
+        })?
+    } else {
+        credential.clone()
+    };
+    {
+        let mut cache = cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.accounts.insert(credential, key.clone());
+        if let Some(quota) = cache.readings.get(&key) {
+            return Some(quota.clone());
+        }
+        if !cache.restored.insert(key) {
+            return None;
+        }
     }
-    let key = official_quota_key(relay)?;
-    let mut cache = cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.insert(relay.id.clone(), key.clone());
-    cache.readings.get(&key).cloned()
+    // Restore the original observation time so persisted readings still expire normally.
+    let quota = super::quota_history::latest_for_relay(relay)
+        .ok()
+        .flatten()?;
+    record_for_relay(relay, quota);
+    get(&relay.credential_ref())
 }
 
 pub(super) fn official_quota_key(relay: &RelayProfile) -> Option<String> {
@@ -173,14 +195,55 @@ pub(super) fn official_quota_key(relay: &RelayProfile) -> Option<String> {
     crate::native_auth::account_scope(&relay.auth_contents).map(|scope| format!("chatgpt:{scope}"))
 }
 
+/// 这个账号（或供应商）最紧的一个额度窗口用了百分之多少；已过重置时间的窗口不算。查不到返回 None。
+pub fn used_percent_for_relay(relay: &RelayProfile) -> Option<f64> {
+    let quota = quota_for_relay(relay)?;
+    let now = now_ms();
+    quota
+        .windows
+        .iter()
+        .filter(|window| window.resets_at_ms.is_none_or(|reset| reset > now))
+        .map(|window| window.used_percent)
+        .filter(|used| used.is_finite())
+        .reduce(f64::max)
+}
+
+/// 这个账号（或供应商）剩余额度的比例（0–1），口径同 [`remaining`]。查不到返回 None。
+pub fn remaining_for_relay(relay: &RelayProfile) -> Option<f64> {
+    quota_for_relay(relay).map(|quota| remaining_at(&quota, now_ms()))
+}
+
+/// 一家供应商剩余最多的那个账号的剩余比例：多账号时任一账号还有额度，这家就还能用。
+pub fn best_remaining(relay: &RelayProfile) -> Option<f64> {
+    relay
+        .credential_views()
+        .iter()
+        .filter_map(remaining_for_relay)
+        .reduce(f64::max)
+}
+
 /// 忘掉一个供应商的额度（删除供应商时用：`login:chatgpt` 的 id 会被新登录的账号复用，
-/// 不清的话新账号会沿用旧账号的额度）。
+/// 不清的话新账号会沿用旧账号的额度）。它名下其余账号的额度一起清掉。
 pub fn forget(relay_id: &str) {
+    let prefix = format!("{relay_id}{}", crate::settings::ACCOUNT_REF_SEPARATOR);
     let mut cache = cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.accounts.remove(relay_id);
-    cache.readings.remove(relay_id);
+    cache
+        .accounts
+        .retain(|key, _| key != relay_id && !key.starts_with(&prefix));
+    cache
+        .readings
+        .retain(|key, _| key != relay_id && !key.starts_with(&prefix));
+}
+
+/// 只忘掉一个凭据（供应商本身或其中一个账号）的额度。
+pub fn forget_credential(credential: &str) {
+    let mut cache = cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.accounts.remove(credential);
+    cache.readings.remove(credential);
 }
 
 /// 秒（可能是小数、负数或很大的数）→ 毫秒，越界时取边界值，不溢出。
@@ -684,10 +747,10 @@ fn refresh_key(relay: &RelayProfile) -> String {
     {
         return format!("credential:{key}");
     }
-    if !relay.official_account_ref.trim().is_empty() {
+    if !relay.official_account_ref.trim().is_empty() && relay.account_id.is_empty() {
         return format!("credential:{}", relay.official_account_ref.trim());
     }
-    format!("credential:{}", relay.id)
+    format!("credential:{}", relay.credential_ref())
 }
 
 fn refresh_flight(relay: &RelayProfile) -> Arc<RefreshFlight> {
@@ -815,33 +878,34 @@ async fn fetch_reading(relay: &RelayProfile) -> anyhow::Result<Option<ProviderQu
 }
 
 /// 包含尚未启用的已导入账号，按凭证引用去重。有效缓存与失败退避限制轮询请求。
-fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(&RelayProfile, u64)> {
-    let mut targets: Vec<(&RelayProfile, u64)> = Vec::new();
+/// 一家登录了多个账号时每个账号各查各的。
+fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(RelayProfile, u64)> {
+    let mut targets: Vec<(RelayProfile, u64)> = Vec::new();
     let mut positions = HashMap::new();
     for provider in &gateway.providers {
-        let relay = &provider.relay;
-        if provider.source == "native:external"
-            || crate::official_login::is_native_owned_login(relay)
-            || !supports(relay)
-        {
-            continue;
-        }
-        // API Key 型套餐关着时不在后台轮询（手动刷新照常可查）。
-        if !provider.enabled && crate::gateway::coding_plan::plan_for_relay(relay).is_some() {
-            continue;
-        }
-        let max_age_ms = provider
-            .subscription_policy
-            .as_ref()
-            .map(|policy| policy.max_age_seconds.saturating_mul(500))
-            .unwrap_or(300_000)
-            .clamp(1_000, 300_000);
-        let next_position = targets.len();
-        let position = *positions.entry(refresh_key(relay)).or_insert(next_position);
-        if position == next_position {
-            targets.push((relay, max_age_ms));
-        } else {
-            targets[position].1 = targets[position].1.min(max_age_ms);
+        for relay in provider.relay.credential_views() {
+            if !supports(&relay) {
+                continue;
+            }
+            // API Key 型套餐关着时不在后台轮询（手动刷新照常可查）。
+            if !provider.enabled && crate::gateway::coding_plan::plan_for_relay(&relay).is_some() {
+                continue;
+            }
+            let max_age_ms = provider
+                .subscription_policy
+                .as_ref()
+                .map(|policy| policy.max_age_seconds.saturating_mul(500))
+                .unwrap_or(300_000)
+                .clamp(1_000, 300_000);
+            let next_position = targets.len();
+            let position = *positions
+                .entry(refresh_key(&relay))
+                .or_insert(next_position);
+            if position == next_position {
+                targets.push((relay, max_age_ms));
+            } else {
+                targets[position].1 = targets[position].1.min(max_age_ms);
+            }
         }
     }
     targets
@@ -849,7 +913,7 @@ fn prefetch_targets(gateway: &GatewaySettings) -> Vec<(&RelayProfile, u64)> {
 
 pub async fn prefetch(gateway: &GatewaySettings) {
     for (relay, max_age_ms) in prefetch_targets(gateway) {
-        let _ = refresh_coordinated(relay, Some(max_age_ms), || fetch_reading(relay)).await;
+        let _ = refresh_coordinated(&relay, Some(max_age_ms), || fetch_reading(&relay)).await;
     }
 }
 
@@ -865,6 +929,51 @@ pub async fn watch(store: GatewayStore) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn account_vault_references_retain_quota_and_share_only_the_same_account() {
+        let mut first = subscription_relay("quota-vault-first", "unused");
+        first.auth_contents = json!({
+            super::super::official_accounts::ACCOUNT_REF: "quota-vault-owner",
+            "codex_plus_gateway": true,
+        })
+        .to_string();
+        let mut alias = first.clone();
+        alias.id = "quota-vault-alias".into();
+        let mut other = first.clone();
+        other.id = "quota-vault-other".into();
+        other.auth_contents = json!({
+            super::super::official_accounts::ACCOUNT_REF: "quota-vault-other-owner",
+        })
+        .to_string();
+        assert!(supports(&first));
+        let mut quota = weekly_usage("plus", now_ms());
+        quota.windows[0].resets_at_ms = Some(now_ms() + 600_000);
+        refresh_coordinated(&first, None, || async { Ok(Some(quota.clone())) })
+            .await
+            .unwrap();
+        assert_eq!(quota_for_relay(&first), Some(quota.clone()));
+        assert_eq!(quota_for_relay(&alias), Some(quota.clone()));
+        assert!(quota_for_relay(&other).is_none());
+        assert_eq!(refresh_key(&first), refresh_key(&alias));
+        assert_ne!(refresh_key(&first), refresh_key(&other));
+        let cached = refresh_coordinated(&alias, Some(300_000), || async {
+            panic!("same account quota must be reused without another fetch")
+        })
+        .await
+        .unwrap();
+        assert_eq!(cached, Some(quota.clone()));
+        alias.auth_contents = other.auth_contents.clone();
+        assert!(quota_for_relay(&alias).is_none());
+        for invalid in [Value::Null, json!(""), json!(" "), json!(123)] {
+            alias.auth_contents = json!({
+                super::super::official_accounts::ACCOUNT_REF: invalid,
+            })
+            .to_string();
+            record_for_relay(&alias, quota.clone());
+            assert!(quota_for_relay(&alias).is_none());
+        }
+    }
+
     use super::*;
     use serde_json::json;
     fn canonical_gateway_fixture(
@@ -932,51 +1041,6 @@ mod tests {
             }],
             updated_at_ms,
             ..ProviderQuota::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn account_vault_references_retain_quota_and_share_only_the_same_account() {
-        let mut first = subscription_relay("quota-vault-first", "unused");
-        first.auth_contents = json!({
-            super::super::official_accounts::ACCOUNT_REF: "quota-vault-owner",
-            "codex_plus_gateway": true,
-        })
-        .to_string();
-        let mut alias = first.clone();
-        alias.id = "quota-vault-alias".into();
-        let mut other = first.clone();
-        other.id = "quota-vault-other".into();
-        other.auth_contents = json!({
-            super::super::official_accounts::ACCOUNT_REF: "quota-vault-other-owner",
-        })
-        .to_string();
-        assert!(supports(&first));
-        let mut quota = weekly_usage("plus", now_ms());
-        quota.windows[0].resets_at_ms = Some(now_ms() + 600_000);
-        refresh_coordinated(&first, None, || async { Ok(Some(quota.clone())) })
-            .await
-            .unwrap();
-        assert_eq!(quota_for_relay(&first), Some(quota.clone()));
-        assert_eq!(quota_for_relay(&alias), Some(quota.clone()));
-        assert!(quota_for_relay(&other).is_none());
-        assert_eq!(refresh_key(&first), refresh_key(&alias));
-        assert_ne!(refresh_key(&first), refresh_key(&other));
-        let cached = refresh_coordinated(&alias, Some(300_000), || async {
-            panic!("same account quota must be reused without another fetch")
-        })
-        .await
-        .unwrap();
-        assert_eq!(cached, Some(quota.clone()));
-        alias.auth_contents = other.auth_contents.clone();
-        assert!(quota_for_relay(&alias).is_none());
-        for invalid in [Value::Null, json!(""), json!(" "), json!(123)] {
-            alias.auth_contents = json!({
-                super::super::official_accounts::ACCOUNT_REF: invalid,
-            })
-            .to_string();
-            record_for_relay(&alias, quota.clone());
-            assert!(quota_for_relay(&alias).is_none());
         }
     }
 
@@ -1607,19 +1671,19 @@ mod tests {
     }
 
     #[test]
-    fn preserved_native_backups_are_not_prefetch_or_lending_targets() {
+    fn native_logins_can_refresh_usage_without_becoming_lending_targets() {
         let relay = subscription_relay("native-backup-prefetch", "native-backup-owner");
         let mut gateway = GatewaySettings::default();
         add_subscription(&mut gateway, &relay, None);
         gateway.providers[0].source = "native:external".into();
-        assert!(prefetch_targets(&gateway).is_empty());
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         gateway.providers[0].source.clear();
         let mut auth: Value =
             serde_json::from_str(&gateway.providers[0].relay.auth_contents).unwrap();
         auth[crate::official_login::GATEWAY_OWNED_MARKER] = json!(true);
         auth[crate::official_login::NATIVE_OWNED_MARKER] = json!(true);
         gateway.providers[0].relay.auth_contents = auth.to_string();
-        assert!(prefetch_targets(&gateway).is_empty());
+        assert_eq!(prefetch_targets(&gateway).len(), 1);
         assert!(!crate::official_login::is_gateway_owned_login(
             &gateway.providers[0].relay
         ));

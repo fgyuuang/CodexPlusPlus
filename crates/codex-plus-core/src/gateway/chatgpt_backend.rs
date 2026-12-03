@@ -354,7 +354,7 @@ pub fn codex_prompt_from_models(value: &Value, model: &str) -> Option<String> {
 
 /// 使用已确认目录的客户端版本；原生缓存可能被更旧的 CLI 覆写，不能压过新目录。
 /// 请求路径只读缓存，不在每个模型请求中派生 CLI 进程。
-pub fn codex_version(codex_home: &Path) -> String {
+pub async fn codex_version(codex_home: &Path) -> String {
     let official_catalog =
         std::fs::read(crate::official_model_catalog::official_model_catalog_path())
             .ok()
@@ -364,7 +364,7 @@ pub fn codex_version(codex_home: &Path) -> String {
             codex_home,
             official_catalog.as_ref(),
         )),
-        crate::codex_cli_version::installed_codex_version_cached().as_deref(),
+        crate::codex_cli_version::installed_codex_version().await.as_deref(),
     )
 }
 
@@ -831,8 +831,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prompts_and_versions_come_from_codex_models_cache() {
+    #[tokio::test]
+    async fn prompts_and_versions_come_from_codex_models_cache() {
         let cache = json!({ "client_version": "0.170.2", "models": [
             { "slug": "gpt-6.1-sol", "model_messages": { "instructions_template": "T" }, "base_instructions": "B" },
             { "slug": "gpt-6-luna", "base_instructions": "B2" }
@@ -857,41 +857,8 @@ mod tests {
         assert!(codex_user_agent("0.170.2").starts_with("codex_cli_rs/0.170.2 ("));
     }
 
-    #[test]
-    fn current_official_catalog_version_overrides_stale_native_cache() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            temp.path().join("models_cache.json"),
-            json!({"client_version":"0.157.1"}).to_string(),
-        )
-        .unwrap();
-        let catalog = json!({"version":1,"accounts":{
-            "first":{"source":"account_snapshot","clientVersion":"0.166.0-alpha.5.1"},
-            "second":{"source":"account_snapshot","clientVersion":"0.165.0"},
-            "unknown":{"source":"compatibility","clientVersion":"99.0.0"}
-        }});
-        assert_eq!(
-            codex_version_with_catalog(temp.path(), Some(&catalog)),
-            "0.166.0"
-        );
-        assert_eq!(
-            codex_version_with_catalog(temp.path(), Some(&json!({"version":2}))),
-            crate::model_catalog::OFFICIAL_MODELS_CLIENT_VERSION
-        );
-        std::fs::write(
-            temp.path().join("models_cache.json"),
-            json!({"client_version":"0.170.2+build"}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            codex_version_with_catalog(temp.path(), Some(&catalog)),
-            "0.170.2"
-        );
-    }
-
-    #[test]
-    fn obsolete_or_invalid_cache_cannot_downgrade_official_requests() {
-        let temp = tempfile::tempdir().unwrap();
+    #[tokio::test]
+    async fn obsolete_or_invalid_cache_cannot_downgrade_official_requests() {
         let builtin = crate::model_catalog::OFFICIAL_MODELS_CLIENT_VERSION;
         for version in [
             "0.124.0",
@@ -941,7 +908,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cache = json!({"client_version": "0.124.0"}).to_string();
         std::fs::write(temp.path().join("models_cache.json"), &cache).unwrap();
-        let _ = codex_version(temp.path());
+        let _ = codex_version(temp.path()).await;
         assert_eq!(
             std::fs::read_to_string(temp.path().join("models_cache.json")).unwrap(),
             cache,

@@ -16,13 +16,18 @@ pub mod browser_use;
 pub mod builtin_takeover;
 pub mod bundled_extensions;
 pub mod ccs_import;
+pub mod magpie_import;
 pub mod cdp;
 pub mod channel_protection;
 pub mod claude_hooks;
+pub mod claude_auto_takeover;
 #[cfg(any(target_os = "windows", test))]
 mod claude_ion_asar;
 pub mod claude_local_backend;
 pub mod claude_localization;
+pub mod claude_page_host;
+pub mod claude_page_market;
+pub mod claude_provider_sources;
 pub mod codex_app_state;
 pub mod codex_app_tools_compat;
 pub mod codex_cli_version;
@@ -40,6 +45,7 @@ pub(crate) mod context_usage;
 pub mod cu_activity;
 pub mod custom_prompts;
 pub mod diagnostic_log;
+pub mod diagnostic_redaction;
 pub mod dictation;
 pub mod disclaimed_spawn;
 pub mod dream_skin;
@@ -55,8 +61,11 @@ pub mod extension_discovery;
 pub mod extension_launch;
 pub mod foreign_reasoning;
 pub mod gateway;
-pub mod global_dictation;
+pub mod gemini_bridge;
+pub mod chatgpt_compat;
+pub mod chatgpt_compat_apply;
 pub mod grok_config;
+pub mod global_dictation;
 pub mod history_turn_recovery;
 pub mod hooks_editor;
 pub mod http_client;
@@ -129,16 +138,20 @@ pub(crate) mod responses_websocket;
 pub(crate) mod rollout_file;
 pub mod routes;
 pub mod script_market;
+pub mod session_names;
+pub mod side_chat;
 pub mod session_tuning;
 pub mod settings;
 pub mod settings_catalog;
-pub mod side_chat;
 pub mod skills;
 pub mod ssh_remote_loopback;
 pub mod status;
 pub mod stepwise;
 pub mod sub2api;
 pub mod task_board;
+#[doc(hidden)]
+pub mod test_sandbox;
+pub mod user_dirs;
 pub mod tools;
 pub mod update;
 pub mod upstream_model_meta;
@@ -175,6 +188,12 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
     windows_integration::activate_process_window(process_id)
 }
 
+/// 只唤起已显示（含最小化）的窗口，不把隐藏窗口翻出来（管理器二次启动用，issue #3223）。
+#[cfg(windows)]
+pub fn windows_activate_visible_process_window(process_id: u32) -> bool {
+    windows_integration::activate_visible_process_window(process_id)
+}
+
 /// 设置 Codex++ 任务栏分组、名称和重启入口，保留 Codex 自己的图标。
 /// 启动器不再对打包版 Codex 调用：改写包应用的 AppUserModelID 会让任务栏丢失官方图标并单独分组（#2499、#2668）。
 #[cfg(windows)]
@@ -194,4 +213,11 @@ pub fn windows_apply_codexplusplus_icon_to_process_window(
 #[cfg(windows)]
 pub fn windows_enumerate_processes() -> Vec<windows_integration::WindowsProcessInfo> {
     windows_integration::enumerate_processes()
+}
+
+/// 单元测试也进家目录沙箱：测试不许碰用户的真实目录（见 [`test_sandbox`]）。
+#[cfg(test)]
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    test_sandbox::enter();
 }

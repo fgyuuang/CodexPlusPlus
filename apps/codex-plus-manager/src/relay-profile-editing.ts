@@ -16,9 +16,10 @@ import type {
   RelayProfile,
   RelayProtocol,
   RelaySessionProvider,
-} from "./App";
+} from "./app-types";
 import { t, tf } from "@/i18n";
 import { isAggregateProfile, normalizeAggregateDefaultRelayId, normalizeAggregateMembers } from "./aggregate-members";
+import { isAggregateRelayProfile, profileRequiresLocalProxy } from "./relay-local-proxy.ts";
 import { clampAggregateRoutePriority, normalizeAggregateRoutes, validateAggregateRoutes } from "./aggregate-routes";
 import { modelSlugFromRowName, suffixWindowString } from "./model-metadata";
 import {
@@ -30,6 +31,7 @@ import {
   requestCompatibilityEnabled,
   stripImageGenerationToolEnabled,
   stripResponsesImageDetailEnabled,
+  stripResponsesOutputEncryptedContentEnabled,
 } from "./model-routes";
 import { relayProfileWithNormalizedApiKeys, relayProfileWithUpdatedApiKey } from "./provider-api-keys";
 import { resolveProviderName } from "./provider-name";
@@ -93,7 +95,7 @@ export function withGeneratedRelayFiles(profile: RelayProfile): RelayProfile {
 }
 
 export function buildRelayConfigToml(
-  profile: Pick<RelayProfile, "id" | "model" | "baseUrl" | "upstreamBaseUrl" | "apiKey" | "protocol" | "sessionProvider" | "relayMode" | "officialMixApiKey" | "webSearchHistoryCompat" | "localCompactionPromptAtEnd" | "strictResponsesReasoning" | "stripImageGenerationTool" | "stripResponsesImageDetail" | "pureApiImageGeneration" | "modelMetadata">,
+  profile: Pick<RelayProfile, "id" | "model" | "baseUrl" | "upstreamBaseUrl" | "apiKey" | "protocol" | "sessionProvider" | "relayMode" | "officialMixApiKey" | "webSearchHistoryCompat" | "localCompactionPromptAtEnd" | "strictResponsesReasoning" | "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "pureApiImageGeneration" | "modelMetadata">,
   options: { includeBearerToken: boolean; requiresOpenAiAuth?: boolean },
 ): string {
   const searchHistoryCompat = profile.webSearchHistoryCompat === true
@@ -104,7 +106,7 @@ export function buildRelayConfigToml(
     && (profile.protocol === "responses" || profile.protocol === "chatCompletions")
     && profile.relayMode !== "aggregate"
     && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || pureApiImageGenerationEnabled(profile)
+  const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || pureApiImageGenerationEnabled(profile)
     ? PROTOCOL_PROXY_BASE_URL
     : profile.baseUrl.trim();
   const apiKey = profile.apiKey.trim();
@@ -217,6 +219,15 @@ export function applyRelayProfilePatchToFiles(
     ? patch
     : { ...patch, sessionProvider: compatibleSession };
   let next: RelayProfile = { ...profile, ...normalizedPatch };
+  if (profile.relayMode === "official" && profile.officialMixApiKey && next.relayMode === "official" && !next.officialMixApiKey) {
+    next.inactiveMixedApi = {
+      configContents: profile.configContents || withGeneratedRelayFiles(profile).configContents,
+      upstreamBaseUrl: profile.upstreamBaseUrl || profile.baseUrl,
+      modelRoutes: profile.modelRoutes,
+    };
+  } else if (profile.relayMode === "official" && !profile.officialMixApiKey && next.officialMixApiKey && profile.inactiveMixedApi) {
+    next = { ...next, ...profile.inactiveMixedApi, inactiveMixedApi: undefined };
+  }
   if (isAggregateRelayProfile(next)) {
     return normalizeAggregateRelayProfile(next, null);
   }
@@ -255,7 +266,7 @@ export function applyRelayProfilePatchToFiles(
   if ("upstreamBaseUrl" in patch) {
     next.baseUrl = patch.upstreamBaseUrl || "";
   }
-  if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+  if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
     const searchHistoryCompat = next.webSearchHistoryCompat === true
       && next.protocol === "responses"
       && next.relayMode !== "aggregate"
@@ -264,7 +275,7 @@ export function applyRelayProfilePatchToFiles(
       && (next.protocol === "responses" || next.protocol === "chatCompletions")
       && next.relayMode !== "aggregate"
       && (next.relayMode !== "official" || next.officialMixApiKey);
-    const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || pureApiImageGenerationEnabled(next)
+    const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || pureApiImageGenerationEnabled(next)
       ? PROTOCOL_PROXY_BASE_URL
       : next.upstreamBaseUrl || next.baseUrl;
     next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
@@ -776,6 +787,25 @@ export function relaySettingsValidation(settings: BackendSettings): string | nul
   return relayModelRoutesSettingsValidation(settings);
 }
 
+/**
+ * 保存某个供应商时的整份设置校验：和 relaySettingsValidation 查的一样，
+ * 但出问题的是别的供应商时点名是哪一个，免得以为是正在编辑的这个有错。
+ */
+export function relaySettingsValidationForSave(settings: BackendSettings, editingId: string): string | null {
+  const named = (profileId: string, message: string) => {
+    if (profileId === editingId) return message;
+    const other = settings.relayProfiles.find((profile) => profile.id === profileId);
+    return tf("供应商「{0}」配置有误：{1}", [other?.name || t("未命名供应商"), message]);
+  };
+  for (const profile of settings.relayProfiles) {
+    const sessionProviderError = relaySessionProviderValidation(profile);
+    if (sessionProviderError) return named(profile.id, sessionProviderError);
+  }
+  const routeIssue = findRelayModelRouteIssue(settings.relayProfiles, settings.relayProfiles);
+  const routeMessage = relayModelRouteIssueMessage(routeIssue);
+  return routeIssue && routeMessage ? named(routeIssue.sourceRelayId, routeMessage) : null;
+}
+
 export function relaySessionProviderValidation(profile: RelayProfile): string | null {
   if (relaySessionProvider(profile) === "openai" && profile.protocol !== "responses") {
     return t("OpenAI 会话身份仅支持 Responses API；Chat Completions 不支持 ChatGPT Remote 的远程压缩。请切换协议或改回 Custom。");
@@ -877,7 +907,7 @@ export function normalizeAggregateProfilesFromRelayProfiles(profiles: RelayProfi
                 relayId: member.profileId,
                 weight: clampAggregateWeight(member.weight),
             })),
-            modelMappings: aggregate.modelMappings.map((mapping) => ({
+            modelMappings: (aggregate.modelMappings ?? []).map((mapping) => ({
                 codexModel: mapping.codexModel,
                 targets: mapping.targets.map((target) => ({
                     relayId: target.profileId,
@@ -1139,20 +1169,13 @@ export const aggregateStrategyOptions: Array<{ value: RelayAggregateStrategy; la
   },
 ];
 
-export function isAggregateRelayProfile(profile: Pick<RelayProfile, "relayMode" | "aggregate">): boolean {
-  return isAggregateProfile(profile);
-}
+export {
+  isAggregateRelayProfile,
+  profileRequiresLocalProxy,
+  relayProviderView,
+} from "./relay-local-proxy.ts";
 
-export type ProviderViewKind = "direct" | "routing" | "failover" | "modelAggregation";
-
-export function relayProviderView(profile: RelayProfile): ProviderViewKind {
-  if (isAggregateRelayProfile(profile)) {
-    return profile.aggregate?.modelAggregationEnabled === true ? "modelAggregation" : "failover";
-  }
-  return profile.protocol !== "responses" || normalizeRelayModelRoutes(profile.modelRoutes).length
-    ? "routing"
-    : "direct";
-}
+export type { ProviderViewKind } from "./relay-local-proxy.ts";
 
 export function normalizeAggregateRelayProfile(profile: RelayProfile, settings: BackendSettings | null): RelayProfile {
     const candidates = settings ? aggregateMemberCandidates(settings, profile.id) : [];
@@ -1412,7 +1435,7 @@ export function normalizeRelayMode(mode: RelayMode | undefined): RelayMode {
 
 /** 协议取值归一化：认不出的值一律回退 Responses，避免脏数据把上游写成直连。 */
 export function normalizeRelayProtocol(value: RelayProtocol | undefined): RelayProtocol {
-  if (value === "chatCompletions" || value === "anthropicMessages") return value;
+  if (value === "chatCompletions" || value === "anthropicMessages" || value === "gemini") return value;
   return "responses";
 }
 
@@ -1646,10 +1669,10 @@ export function inferAggregateModelList(profile: RelayProfile, settings: Backend
     ? cliproxyOfficialModelAliases(settings)
     : [];
   return aggregateOrderedModelList(
-    aggregate,
+    { ...aggregate, modelMappingsEnabled: aggregate.modelMappingsEnabled !== false, modelMappings: aggregate.modelMappings ?? [] },
     memberProfiles,
     officialLoginModelList(settings),
-    settings.officialLoginMixedMode,
+    Boolean(settings.officialLoginMixedMode),
     officialCliproxyModels,
     cliproxyGeneralModelAliases(settings, officialCliproxyModels.length > 0),
   ).filter(Boolean).join("\n");

@@ -53,6 +53,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
   // 余额和供应商池卡片共用一份（#2793），谁先查到另一边直接用。
   const [balances, setBalances] = useState<ProviderBalance[] | null>(cachedProviderBalances().balances);
   const [loadingBalances, setLoadingBalances] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [split, setSplit] = useState<"provider" | "model" | "agent">("provider");
   const [chartStyle, setChartStyle] = useState<"bar" | "line">("bar");
   // 只管理 Codex 时不按 Agent 拆分：没有占比条，也没有「按 Agent」页签。
@@ -63,6 +64,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
   const load = async (next: UsageRange) => {
     const id = ++latest.current;
     setFailedRange(undefined);
+    setLoading(true);
     try {
       const result = await invoke<{ status: string; message: string } & Partial<UsageSummary>>("load_gateway_usage", { range: next });
       if (id !== latest.current) return;
@@ -79,6 +81,8 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
         setFailedRange(next);
         await notify(t("调用失败"), String(error), "failed");
       }
+    } finally {
+      if (id === latest.current) setLoading(false);
     }
   };
   const loadBalances = async (force: boolean) => {
@@ -129,7 +133,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
 
   // 参照 Cursor 的设置页：时间段在标题行、数字一排、图表一张卡、明细一张表；余额放最后。
   return (
-    <div className="gw-usage cx-page">
+    <div aria-busy={loading || undefined} className="gw-usage cx-page" data-loading={loading || undefined}>
       {/* 时间段和刷新都放进标题行右侧：页内只剩「统计 / 请求」一排胶囊，不再上下两排。 */}
       <TopbarActions>
         <div aria-label={t("时间段")} className="mg-segmented gw-usage-range" role="radiogroup">
@@ -140,7 +144,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
           ))}
         </div>
         <button aria-label={t("刷新")} className="gw-icon-button gw-usage-refresh" onClick={() => { void load(range); void loadBalances(true); }} title={t("刷新")} type="button">
-          <RefreshCw className={`h-4 w-4 ${loadingBalances ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-4 w-4 ${loading || loadingBalances ? "animate-spin" : ""}`} />
         </button>
       </TopbarActions>
 
@@ -170,7 +174,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
             value: totals?.calls ?? 0,
             hint: (
               <span data-tone={totals?.errors ? "err" : undefined}>
-                {rate === null ? t("还没有请求") : totals?.errors ? tf("成功率 {0}% · {1} 次出错", [(rate * 100).toFixed(1), totals.errors]) : t("全部成功")}
+                {rate === null ? t(loading ? "正在读取…" : "还没有请求") : totals?.errors ? tf("成功率 {0}% · {1} 次出错", [(rate * 100).toFixed(1), totals.errors]) : t("全部成功")}
                 {totals?.images ? ` · ${tf("生图 {0} 次", [totals.images])}` : ""}
               </span>
             ),

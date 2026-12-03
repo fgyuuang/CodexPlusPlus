@@ -524,6 +524,7 @@ pub enum UpstreamWireApi {
     Responses,
     AnthropicMessages,
     ChatCompletions,
+    Gemini,
     AudioTranscriptions,
     ImageGenerations,
     ImageEdits,
@@ -2369,6 +2370,7 @@ async fn open_selected_vendor_compaction(
             relay: vendor,
             upstream_model: None,
             auto_retry: true,
+            gateway_retry: None,
         }),
     )
     .await?;
@@ -2384,6 +2386,7 @@ async fn open_selected_vendor_compaction(
     let wire_api = match result.wire_api {
         super::UpstreamWireApi::Responses => UpstreamWireApi::Responses,
         super::UpstreamWireApi::ChatCompletions => UpstreamWireApi::ChatCompletions,
+        super::UpstreamWireApi::Gemini => UpstreamWireApi::Gemini,
         super::UpstreamWireApi::AnthropicMessages => UpstreamWireApi::AnthropicMessages,
         super::UpstreamWireApi::AudioTranscriptions => UpstreamWireApi::AudioTranscriptions,
         super::UpstreamWireApi::ImageGenerations => UpstreamWireApi::ImageGenerations,
@@ -3474,7 +3477,7 @@ mod direct_official_auth_tests {
                 assert!(request.contains("\"model\":\"gpt-6.1-sol\""));
                 let expected_version = crate::gateway::chatgpt_backend::select_codex_version(
                     Some("0.166.0"),
-                    crate::codex_cli_version::installed_codex_version_cached().as_deref(),
+                    crate::codex_cli_version::installed_codex_version().await.as_deref(),
                 );
                 assert!(
                     request
@@ -3980,7 +3983,7 @@ async fn open_official_chatgpt_responses_request(
         .unwrap_or("");
     let client_version = crate::gateway::chatgpt_backend::codex_version(
         &crate::codex_home::default_codex_home_dir(),
-    );
+    ).await;
     let client = crate::http_client::proxied_client(&effective_user_agent(
         configured_user_agent,
         original_user_agent,
@@ -4838,7 +4841,7 @@ async fn upstream_request_parts(
     {
         request_json["model"] = json!(model);
     }
-    if relay.protocol == RelayProtocol::AnthropicMessages {
+    if matches!(relay.protocol, RelayProtocol::AnthropicMessages | RelayProtocol::Gemini) {
         let (endpoint, body, wire, compact) = super::upstream_request_parts(
             relay,
             request_json,
@@ -4849,11 +4852,15 @@ async fn upstream_request_parts(
             super::ProxySessionHeaders::default(),
         )
         .await?;
-        debug_assert_eq!(wire, super::UpstreamWireApi::AnthropicMessages);
-        return Ok((endpoint, body, UpstreamWireApi::AnthropicMessages, compact));
+        let local_wire = match wire {
+            super::UpstreamWireApi::AnthropicMessages => UpstreamWireApi::AnthropicMessages,
+            super::UpstreamWireApi::Gemini => UpstreamWireApi::Gemini,
+            _ => anyhow::bail!("unexpected wire protocol from shared upstream adapter"),
+        };
+        return Ok((endpoint, body, local_wire, compact));
     }
     let mut body = match relay.protocol {
-        RelayProtocol::AnthropicMessages => unreachable!("handled above"),
+        RelayProtocol::AnthropicMessages | RelayProtocol::Gemini => unreachable!("handled above"),
         RelayProtocol::Responses => request_json,
         RelayProtocol::ChatCompletions => responses_to_chat_completions_with_options(
             request_json,
@@ -4927,13 +4934,14 @@ async fn upstream_request_parts(
 
     let wire_api = match relay.protocol {
         RelayProtocol::AnthropicMessages => UpstreamWireApi::AnthropicMessages,
+        RelayProtocol::Gemini => UpstreamWireApi::Gemini,
         RelayProtocol::Responses => UpstreamWireApi::Responses,
         RelayProtocol::ChatCompletions => UpstreamWireApi::ChatCompletions,
     };
     Ok((
         match relay.protocol {
-            RelayProtocol::AnthropicMessages => {
-                unreachable!("handled by upstream Anthropic adapter")
+            RelayProtocol::AnthropicMessages | RelayProtocol::Gemini => {
+                unreachable!("handled by shared upstream adapter")
             }
             // v2 压缩请求走普通 /responses 端点（compaction_trigger 在 input 里）；
             // 显式 legacy compact 保留原端点。

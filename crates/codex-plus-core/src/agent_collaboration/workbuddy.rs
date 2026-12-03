@@ -8,7 +8,7 @@ use tokio::process::Command;
 
 pub(super) fn candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(home) = directories::BaseDirs::new() {
+    if let Some(home) = crate::user_dirs::BaseDirs::new() {
         let local = home.data_local_dir();
         for app in ["WorkBuddyCN", "WorkBuddy"] {
             paths.push(
@@ -17,6 +17,48 @@ pub(super) fn candidates() -> Vec<PathBuf> {
                     .join(app)
                     .join("resources/app.asar.unpacked/cli/bin/codebuddy"),
             );
+        }
+    }
+    #[cfg(windows)]
+    if crate::test_sandbox::active_home().is_none() {
+        use std::os::windows::process::CommandExt;
+        // Portable desktop installations advertise their executable in the uninstall registry.
+        for hive in [
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        ] {
+            let mut command = std::process::Command::new("reg.exe");
+            command.args(["query", hive, "/s", "/f", "WorkBuddy", "/d"]);
+            command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+            if let Ok(output) = command.output() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines().filter(|line| line.contains("DisplayIcon")) {
+                    if let Some((_, location)) = line.split_once("REG_SZ") {
+                        let executable =
+                            PathBuf::from(location.trim().trim_end_matches(",0").trim_matches('"'));
+                        if let Some(directory) = executable.parent() {
+                            let mut versions: Vec<_> =
+                                std::fs::read_dir(directory.join("versions"))
+                                    .into_iter()
+                                    .flatten()
+                                    .flatten()
+                                    .collect();
+                            versions.sort_by_key(|entry| {
+                                std::cmp::Reverse(
+                                    entry.metadata().and_then(|meta| meta.modified()).ok(),
+                                )
+                            });
+                            let roots = versions
+                                .into_iter()
+                                .map(|entry| entry.path())
+                                .chain(std::iter::once(directory.to_path_buf()));
+                            paths.extend(roots.map(|root| {
+                                root.join("resources/app.asar.unpacked/cli/bin/codebuddy")
+                            }));
+                        }
+                    }
+                }
+            }
         }
     }
     #[cfg(target_os = "macos")]

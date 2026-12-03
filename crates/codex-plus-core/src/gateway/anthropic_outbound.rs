@@ -1037,6 +1037,20 @@ fn take_sse_block(buffer: &mut String) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn responses_to_anthropic_request_usage_preserves_cache_presence() {
+        for (details, known) in [
+            (json!({}), false),
+            (json!({"input_tokens_details": {"cached_tokens": 0}}), true),
+        ] {
+            let mut converter = ResponsesSseToAnthropicSse::new("test-model", 0);
+            converter.finish_message(&json!({"usage":details}), &mut String::new());
+            let usage = converter.usage().unwrap();
+            assert_eq!(usage.cached_tokens, 0);
+            assert_eq!(usage.cached_tokens_known, known);
+        }
+    }
+
     fn sse(events: &[Value]) -> String {
         events
             .iter()

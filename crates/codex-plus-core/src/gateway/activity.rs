@@ -57,7 +57,7 @@ pub struct RouteRecord {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentActivity {
     pub agent: String,
@@ -71,7 +71,7 @@ pub struct AgentActivity {
     pub last: Option<RouteRecord>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivitySnapshot {
     pub agents: Vec<AgentActivity>,
@@ -243,6 +243,19 @@ impl RouteRecorder {
                 .filter(|step| step.outcome != "skipped")
                 .count()
                 > 1;
+        if let Some(id) = self.request_id.as_deref() {
+            let mut record = self.record.clone();
+            for member in &mut record.planned {
+                member.relay_name = super::accounts::mask_account_name(&member.relay_name);
+                member.relay_id = super::accounts::mask_account_name(&member.relay_id);
+            }
+            for step in &mut record.steps {
+                step.key_id.clear();
+                step.relay_name = super::accounts::mask_account_name(&step.relay_name);
+                step.relay_id = super::accounts::mask_account_name(&step.relay_id);
+            }
+            crate::request_log::record_running_route(id, record);
+        }
         let mut state = lock();
         if let Some(id) = self.request_id {
             let mut record = self.record.clone();

@@ -398,22 +398,18 @@ async fn run_weixin_connect_with_jiajia(
     store.update(ConnectState::recover_interrupted)?;
 
     // 微信里的加加：模式、命令、审批在消息进直连流程前处理；加加的回复由后台任务转发。
-    let bridge = Arc::new(
-        jiajia_bridge::JiajiaBridge::new(
-            jiajia,
-            client.clone(),
-            store.sibling_path("jiajia"),
-            jiajia_bridge::owner_peer(&config.linked_user_id, &config.allow_from),
-            codex_path.clone(),
-            config.bridge_settings(),
-            push_log,
-        )
-        .with_focus(Arc::new(jiajia_bridge::LiveSessions), &config.work_dir),
-    );
+    let bridge = Arc::new(jiajia_bridge::JiajiaBridge::new(
+        jiajia,
+        client.clone(),
+        store.sibling_path("jiajia"),
+        jiajia_bridge::owner_peer(&config.linked_user_id, &config.allow_from),
+        codex_path.clone(),
+        config.bridge_settings(),
+        push_log,
+    )
+    .with_focus(Arc::new(jiajia_bridge::LiveSessions), &config.work_dir, outbound.clone()));
     bridge.seed_tokens(&store.load()?.context_tokens);
-    let _forwarder = AbortOnDrop(tokio::spawn(
-        Arc::clone(&bridge).run_forwarder(Arc::clone(&stop)),
-    ));
+    let _forwarder = AbortOnDrop(tokio::spawn(Arc::clone(&bridge).run_forwarder(Arc::clone(&stop))));
     let mut app_config = AppServerConfig {
         executable: config.codex_path.clone(),
         work_dir,

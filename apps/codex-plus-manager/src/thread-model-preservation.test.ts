@@ -732,6 +732,7 @@ describe("settings-driven catalog refresh ownership", () => {
       codexPlusModelPickerCatalogChanged() {}, renderCodexPlusMenu() {}, scheduleCodexModelWhitelistRefresh() {},
       scheduleDeferredScan() {},
       syncCodexPlusGroupModelQueries() {},
+      codexPlusEmitExtensionEvent() {},
       sendCodexPlusDiagnostic() {},
     });
     context.window.__codexPlusModelCatalogRuntime = runtime;

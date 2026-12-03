@@ -201,9 +201,11 @@ fn auto_detect_executable(provider: Provider, local_appdata: Option<&Path>) -> O
         Provider::WorkBuddy => "codebuddy",
         Provider::Antigravity => "agy",
     };
-    if let Some(home) = directories::BaseDirs::new() {
+    if let Some(home) = crate::user_dirs::BaseDirs::new() {
         candidates.push(home.home_dir().join(".local/bin").join(command));
         candidates.push(home.home_dir().join(".cargo/bin").join(command));
+        #[cfg(windows)]
+        candidates.push(home.config_dir().join("npm").join(format!("{command}.cmd")));
     }
     candidates
         .into_iter()
@@ -234,6 +236,10 @@ pub(super) fn resolve_command(command: &str) -> Option<PathBuf> {
         #[cfg(windows)]
         {
             let candidate = directory.join(format!("{command}.exe"));
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+            let candidate = directory.join(format!("{command}.cmd"));
             if is_executable(&candidate) {
                 return Some(candidate);
             }
