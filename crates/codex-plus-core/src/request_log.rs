@@ -1069,8 +1069,6 @@ mod tests {
 
     fn entry(id: &str) -> RequestLogEntry {
         RequestLogEntry {
-            route: None,
-            context_summary: None,
             id: id.to_string(),
             timestamp_ms: 0,
             started_at_ms: 0,
@@ -1146,7 +1144,7 @@ mod tests {
         .unwrap();
         assert_eq!(usage.input_tokens, 2 + 579209 + 1234);
         assert_eq!(usage.cached_tokens, 579209);
-        assert!(usage.cached_tokens_known);
+        assert_eq!(usage.cached_tokens_known, Some(true));
         // 只有 cache_read 时也要加上。
         let usage = usage_from_usage_value(&json!({
             "input_tokens": 2,
@@ -1169,7 +1167,7 @@ mod tests {
         .unwrap();
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.cached_tokens, 88);
-        assert!(usage.cached_tokens_known);
+        assert_eq!(usage.cached_tokens_known, Some(true));
     }
 
     #[test]
@@ -1233,7 +1231,7 @@ mod tests {
             "usage":{"input_tokens":12,"output_tokens":3}});
         let terminal = final_response_usage(&response).unwrap();
         assert_eq!(terminal.response_id.as_deref(), Some("resp_supplier"));
-        assert!(!terminal.usage.cached_tokens_known);
+        assert_eq!(terminal.usage.cached_tokens_known, Some(false));
         assert_eq!(terminal.usage.cache_hit_ratio(), None);
         for id in ["", "two words"] {
             response["id"] = json!(id);
@@ -1258,7 +1256,7 @@ mod tests {
         ] {
             let parsed = usage_from_usage_value(&usage).unwrap();
             assert_eq!(parsed.cached_tokens, 0);
-            assert_eq!(parsed.cached_tokens_known, known);
+            assert_eq!(parsed.cached_tokens_known, Some(known));
             assert_eq!(serde_json::to_value(&parsed).unwrap()["cachedTokensKnown"], known);
             assert_eq!(parsed.cache_hit_ratio(), known.then_some(0.0));
         }
@@ -1266,7 +1264,7 @@ mod tests {
             "inputTokens": 10, "outputTokens": 2, "cachedTokens": 0
         }))
         .unwrap();
-        assert!(!legacy.cached_tokens_known);
+        assert_eq!(legacy.cached_tokens_known, None);
     }
 
     #[test]

@@ -5010,7 +5010,7 @@ mod tests {
     /// 外部脚本会把 `modelWindows` 写成 map；读的时候要认，并且转成文本形态，
     /// 否则整份 gateway.json 解析失败，网关连绑定都读不到。
     #[test]
-    fn relay_profile_accepts_json_text_fields_written_as_maps() {
+    fn relay_profile_accepts_ecnu_window_and_metadata_maps() {
         let profile: RelayProfile = serde_json::from_value(json!({
             "id": "chat-ecnu",
             "name": "Chat ECNU",
@@ -5021,8 +5021,8 @@ mod tests {
         }))
         .expect("map 形态的 JSON 文本字段也要能读");
 
-        assert_eq!(profile.model_windows, r#"{"ecnu-reasoner":524288}"#);
-        assert_eq!(profile.model_auto_compact, r#"{"ecnu-reasoner":80}"#);
+        assert_eq!(profile.model_windows, r#"{"ecnu-reasoner":"524288"}"#);
+        assert_eq!(profile.model_auto_compact, r#"{"ecnu-reasoner":"80"}"#);
         assert_eq!(
             profile.model_metadata,
             r#"{"ecnu-reasoner":{"displayName":"Reasoner"}}"#
@@ -5030,7 +5030,7 @@ mod tests {
         assert_eq!(profile.model_vlm, r#"{"ecnu-reasoner":"strip"}"#);
         // 写回去还是字符串，不会把 map 再写进磁盘。
         let saved = serde_json::to_value(&profile).unwrap();
-        assert_eq!(saved["modelWindows"], json!(r#"{"ecnu-reasoner":524288}"#));
+        assert_eq!(saved["modelWindows"], json!(r#"{"ecnu-reasoner":"524288"}"#));
     }
 
     /// 正常的文本形态还要照旧读，null / 缺字段都当空串。

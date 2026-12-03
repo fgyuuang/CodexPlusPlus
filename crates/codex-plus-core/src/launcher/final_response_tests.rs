@@ -185,7 +185,7 @@ async fn responses_supplier_receipt_requires_delivered_unchanged_terminal() {
                 assert_eq!(log.entry.final_response_id.as_deref(), Some("resp_supplier"));
                 assert_eq!(log.entry.relay_id, "final-supplier");
                 assert_eq!(log.entry.upstream_model, "final-upstream-model");
-                assert!(!log.entry.usage.as_ref().unwrap().cached_tokens_known);
+                assert_eq!(log.entry.usage.as_ref().unwrap().cached_tokens_known, Some(false));
             } else {
                 assert!(log.entry.final_response_evidence.is_none(), "{case}");
                 assert!(log.entry.final_response_id.is_none(), "{case}");
@@ -263,7 +263,7 @@ async fn chat_conversion_records_delivered_final_id_and_preserves_cache_knowledg
             let counts = log.entry.usage.as_ref().unwrap();
             assert_eq!(counts.input_tokens, 120);
             assert_eq!(counts.cached_tokens, cached.unwrap_or(0));
-            assert_eq!(counts.cached_tokens_known, cached.is_some());
+            assert_eq!(counts.cached_tokens_known, Some(cached.is_some()));
             assert_eq!(log.entry.relay_id, "final-supplier");
             assert_eq!(log.entry.upstream_model, "final-upstream-model");
             assert_eq!(delivered["response"]["usage"]["input_tokens"], 120 - cached.unwrap_or(0));

@@ -5,7 +5,7 @@ use codex_plus_core::gateway::apply::{
     ensure_codex_linkable,
     copy_claude_provider, create_provider, delete_group, delete_provider,
     disable_binding, enable_binding, note_claude_switched, note_codex_switched, provider_reasoning,
-    reapply_if_port_changed, set_provider_metadata, refresh_enabled, reorder_providers, reset_model_selections, save_group,
+    reapply_if_port_changed, refresh_enabled, reorder_providers, reset_model_selections, save_group,
     set_pool_member, set_provider_enabled, set_provider_metadata, set_provider_windows,
     update_provider,
 };
@@ -250,8 +250,6 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
     assert!(object.contains_key("kimi-k3"), "{object:?}");
     // 直连供应商默认以引用的方式在共享供应商里，它的模型也进了 Codex 的模型目录。
     assert!(object.keys().any(|key| key.contains("gpt-direct")), "{object:?}");
-    // Kimi 不认 tool_search：它名下每个模型的元数据都带 supports_search_tool=false。
-    for key in ["deepseek-v4-pro", "kimi-k3"] {
     // Kimi 不认 tool_search：其模型和包含它的自动组都必须关闭。
     for key in ["kimi-k3", "deepseek-v4-pro"] {
         assert_eq!(

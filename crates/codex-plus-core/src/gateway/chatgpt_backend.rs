@@ -859,6 +859,7 @@ mod tests {
 
     #[tokio::test]
     async fn obsolete_or_invalid_cache_cannot_downgrade_official_requests() {
+        let temp = tempfile::tempdir().unwrap();
         let builtin = crate::model_catalog::OFFICIAL_MODELS_CLIENT_VERSION;
         for version in [
             "0.124.0",

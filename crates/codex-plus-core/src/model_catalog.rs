@@ -2462,11 +2462,13 @@ mod model_fetch_tests {
             config_contents: "model = 'bound'\n".into(),
             ..RelayProfile::default()
         };
-        let catalog = relay_profile_model_catalog_value(home.path(), &profile);
+        let mut settings = BackendSettings { active_relay_id: profile.id.clone(), relay_profiles: vec![profile.clone()], ..Default::default() };
+        let catalog = relay_profile_model_catalog_value(home.path(), &settings);
         assert_eq!(catalog["effective_config_model"], "current");
         assert_eq!(catalog["default_model"], "bound");
         profile.model_list = "current".into();
-        assert_eq!(relay_profile_model_catalog_value(home.path(), &profile)["default_model"], "");
+        settings.relay_profiles[0] = profile;
+        assert_eq!(relay_profile_model_catalog_value(home.path(), &settings)["default_model"], "");
     }
 
     #[test]

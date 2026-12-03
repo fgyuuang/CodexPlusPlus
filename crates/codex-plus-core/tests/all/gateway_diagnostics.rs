@@ -124,8 +124,6 @@ fn activity(agent: &ToolId, time: u64, success: bool) -> ActivitySnapshot {
                 result: if success { "answered" } else { "failed" }.into(),
                 cooling_ms: None,
                 finished_at_ms: time,
-                context_window: None,
-                truncated: false,
                 elapsed_ms: 1,
                 context_window: None,
                 truncated: false,

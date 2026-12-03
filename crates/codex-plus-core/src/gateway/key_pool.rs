@@ -1184,24 +1184,24 @@ mod tests {
         let now = Instant::now();
         let exhausted = FailureClass::QuotaExhausted { reset_after: None };
         for key in [&selected, &other] {
-            record_failure(key, &exhausted, now);
+            record_failure(key, "", &exhausted, now);
         }
         clear_official_quota_cooldown(&selected.relay_id, now);
-        assert!(cooling_remaining(&selected, now).is_none());
-        assert!(cooling_remaining(&other, now).is_some());
+        assert!(cooling_remaining(&selected, "", now).is_none());
+        assert!(cooling_remaining(&other, "", now).is_some());
 
         let later = now + Duration::from_secs(1);
-        record_failure(&selected, &exhausted, later);
+        record_failure(&selected, "", &exhausted, later);
         clear_official_quota_cooldown(&selected.relay_id, now);
-        assert!(cooling_remaining(&selected, later).is_some());
+        assert!(cooling_remaining(&selected, "", later).is_some());
 
         for failure in [
             FailureClass::RateLimited { retry_after: None },
             FailureClass::AuthInvalid,
         ] {
-            record_failure(&selected, &failure, later);
+            record_failure(&selected, "", &failure, later);
             clear_official_quota_cooldown(&selected.relay_id, later);
-            assert!(cooling_remaining(&selected, later).is_some());
+            assert!(cooling_remaining(&selected, "", later).is_some());
         }
     }
 

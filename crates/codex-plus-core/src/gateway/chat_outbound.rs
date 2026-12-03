@@ -960,7 +960,7 @@ mod tests {
         ] {
             let usage = responses_usage(Some(&details)).request_usage();
             assert_eq!(usage.cached_tokens, 0);
-            assert_eq!(usage.cached_tokens_known, known);
+            assert_eq!(usage.cached_tokens_known, Some(known));
         }
     }
 

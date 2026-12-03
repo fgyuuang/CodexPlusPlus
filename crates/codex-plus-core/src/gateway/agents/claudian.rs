@@ -291,6 +291,8 @@ mod tests {
                 display_name: "API model".into(),
                 context_window: Some(200_000),
                 reasoning_levels: vec!["high".into()],
+                input_modalities: vec!["text".into()],
+                supports_reasoning: true,
             }],
         };
         (temp, env, vault, wiring)

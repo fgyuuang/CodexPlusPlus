@@ -499,6 +499,8 @@ fn fixture_with_aggregate(active_aggregate: bool) -> (Fixture, Value) {
     }]);
     let mut settings = fixture.store.load().unwrap();
     settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+        model_mappings: Vec::new(),
+        model_mappings_enabled: true,
         id: "agg".into(),
         name: "聚合".into(),
         session_provider: RelaySessionProvider::Custom,

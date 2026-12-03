@@ -1047,7 +1047,7 @@ mod tests {
             converter.finish_message(&json!({"usage":details}), &mut String::new());
             let usage = converter.usage().unwrap();
             assert_eq!(usage.cached_tokens, 0);
-            assert_eq!(usage.cached_tokens_known, known);
+            assert_eq!(usage.cached_tokens_known, Some(known));
         }
     }
 

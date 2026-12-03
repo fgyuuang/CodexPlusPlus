@@ -577,7 +577,7 @@ async fn first_official_probe_and_catalog_negotiate_one_version_despite_an_old_n
             .await
             .unwrap()
             .unwrap();
-        let version = codex_plus_core::gateway::chatgpt_backend::codex_version(temp.path());
+        let version = codex_plus_core::gateway::chatgpt_backend::codex_version(temp.path()).await;
         // 本机安装的 Codex 更新时会取安装版本（#3178），所以缓存版本只是下限。
         if cached_version == "0.124.0" {
             assert_ne!(version, cached_version);
