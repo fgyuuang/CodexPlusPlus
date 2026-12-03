@@ -288,7 +288,9 @@
       }
       // 索引目录并进了插件页，分类标题才做成链接（见 codexPlusPluginCategoryOpen）。
       const listed = (extra?.marketplaces || []).some((market) => codexPlusPluginNativeIndexMarket(market) && market.plugins?.length > 0);
-      document.documentElement?.toggleAttribute(codexPlusPluginCategoryAttribute, listed);
+      if (typeof document !== "undefined") {
+        document.documentElement?.toggleAttribute(codexPlusPluginCategoryAttribute, listed);
+      }
       if (!listed) codexPlusPluginNativeSectionOrder(null);
     }
     codexPlusPluginNativeRemember(result);

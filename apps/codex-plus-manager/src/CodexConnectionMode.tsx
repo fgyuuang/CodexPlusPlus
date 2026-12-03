@@ -3,7 +3,7 @@
 // - 直连（单选）：Codex 直接连一家，关掉 Codex++ 也能用（需协议转换的除外），换供应商点「使用」。
 // 两种模式共用同一份列表、同一套行样式与菜单；当前模式不支持的条目默认折叠收在列表下方一行，不丢失也不干扰选择。
 import { lazy, Suspense, useMemo, useState } from "react";
-import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
+import { Cable, ChevronRight, Layers3, Loader2, RefreshCw, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import {
@@ -339,6 +339,14 @@ export function CodexProviderList({
         title={maskAccountName(item.name)}
         {...sortProps}
       >
+        {entry?.quotaApi && <button type="button" className="cx-icon-button" disabled={busy != null}
+          aria-label={t("刷新额度")} title={t("刷新额度")}
+          onClick={event => {
+            event.stopPropagation();
+            void run(`quota:${entry.id}`, "refresh_gateway_quota", { id: entry.id }, t("刷新额度"), true);
+          }}>
+          <RefreshCw size={15} className={busy === `quota:${entry.id}` ? "animate-spin" : undefined} />
+        </button>}
         {folded ? null : mode === "aggregate" && entry ? (
           <Switch
             label={tf("给 Codex 用 {0}", [maskAccountName(entry.name)])}

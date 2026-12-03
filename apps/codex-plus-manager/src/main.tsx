@@ -101,9 +101,7 @@ function loadWindowRoot(hash: string): Promise<ComponentType> {
   return import("./App").then((module) => module.App);
 }
 
-const app = document.getElementById("app");
-
-if (app instanceof HTMLElement) {
+function mountApp(app: HTMLElement) {
   const hash = window.location.hash;
   // 开关行只有开关本身可点：所有窗口统一拦掉 label 的整行切换。
   installSwitchOnlyClicks();
@@ -131,4 +129,18 @@ if (app instanceof HTMLElement) {
         </StartupErrorBoundary>,
       );
     });
+}
+
+const app = document.getElementById("app");
+if (app instanceof HTMLElement) {
+  if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)
+    && new URLSearchParams(location.search).has("previewRoute")) {
+    const preview = import.meta.glob<{ installUsagePreviewMocks: () => void }>("../preview/quota-usage.tsx");
+    const loadPreview = preview["../preview/quota-usage.tsx"];
+    if (loadPreview) {
+      void loadPreview().then(({ installUsagePreviewMocks }) => installUsagePreviewMocks())
+        .catch((error: unknown) => console.error("Usage preview could not load:", error))
+        .then(() => mountApp(app));
+    } else mountApp(app);
+  } else mountApp(app);
 }
