@@ -2,6 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { quotaCalendarRange, quotaCalendarSlots, quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaTimeScale, quotaTrend } from "./quota-timeline.ts";
 
+test("calendar keeps observed intervals visible when a rolling reset has no proven full start", () => {
+  const hour = 3_600_000;
+  const first = { windowMinutes: 300, usedPercent: 20, observedAtMs: 10 * hour, resetsAtMs: 14 * hour };
+  const latest = { ...first, usedPercent: 30, observedAtMs: 11 * hour, resetsAtMs: 15 * hour };
+  const cycle = quotaCycle([first], latest, latest.observedAtMs, latest.observedAtMs);
+  assert.equal(cycle.current?.fullAt, undefined);
+  const [slot] = quotaCalendarSlots(cycle, 300, latest.observedAtMs, { start: 0, end: 24 * hour });
+  assert.equal(slot.start, first.observedAtMs);
+  assert.equal(slot.resetAt, latest.resetsAtMs);
+  const scale = quotaTimeScale(0, 168 * hour, { start: cycle.start, end: cycle.end });
+  assert.equal(scale.expanded, true);
+});
+
 test("剩余比例不把过期、已重置或非法数据当作恢复额度", () => {
   const window = { windowMinutes: 300, usedPercent: 25, resetsAtMs: 1_000_000 };
   const quota = { updatedAtMs: 10_000, windows: [window] };

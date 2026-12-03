@@ -130,7 +130,9 @@ export function quotaCalendarSlots(cycle: ReturnType<typeof quotaCycle>, minutes
     // 提前重置时，旧周期按下一周期重新观测到的边界收尾。
     const next = cycle.cycles[index + 1];
     const resetAt = next ? Math.min(sample.resetsAtMs, next.fullAt ?? next.points[0].observedAtMs) : sample.resetsAtMs;
-    slots.push({ start: group.fullAt, resetAt, sample, kind });
+    // A drifting reset cannot prove the full start. Still show the interval actually observed.
+    const start = group.fullAt ?? (minutes !== null ? group.points[0].observedAtMs : undefined);
+    slots.push({ start, resetAt, sample, kind });
   }
   const current = slots.at(-1);
   const length = (minutes ?? 0) * 60_000;
