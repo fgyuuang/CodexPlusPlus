@@ -1,3 +1,4 @@
+import type { OfficialExperienceSettings } from "./LocalOfficialAccountsScreen";
 // 管理器主界面（App 与各页面）共用的后端载荷与设置类型。
 import type { ManagerPageSummary } from "./extension-manager-pages";
 import type { CodexContextEntries, ContextKind } from "./context-config-text";
@@ -67,6 +68,7 @@ export type MultiLaunchInstancesResult = CommandResult<{
 
 /** 顶层的 `codexAppWhaleBalance*` 是大肥鱼（Agent 桌宠类型之一）的余额配置。 */
 export type BackendSettings = WhaleBalanceSettings & {
+  officialExperience?: OfficialExperienceSettings;
   officialLoginMixedMode?: boolean;
   officialLoginRelayId?: string;
   activeOfficialAccountId?: string;

@@ -1,3 +1,4 @@
+import { LocalOfficialAccountsScreen, type OfficialAccount, type OfficialAccountsResult, type OfficialAccountActions, type OfficialLoginSessionResult } from "./LocalOfficialAccountsScreen";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -585,6 +586,8 @@ export function App() {
   const [multiLaunchInstancesLoading, setMultiLaunchInstancesLoading] = useState(false);
   const [multiLaunchActionPending, setMultiLaunchActionPending] = useState<string | null>(null);
   const multiLaunchInstancesRequestRef = useRef(false);
+  const [localOfficialAccountsOpen, setLocalOfficialAccountsOpen] = useState(false);
+  const [officialAccounts, setOfficialAccounts] = useState<OfficialAccountsResult | null>(null);
   const [settingsForm, setSettingsForm] = useState<BackendSettings>({ ...defaultSettings });
   // 左侧 Agent 切换栏的数据源。后端是唯一事实来源，不落 localStorage —— 多窗口
   // 同时开着时才不会各说各话。
@@ -927,6 +930,164 @@ export function App() {
       showResultNotice(t("本地拓展"), result);
       await refreshUserScriptInventory();
     }
+  };
+
+  const refreshOfficialAccounts = async (silent = false) => {
+    const result = await run(() => call<OfficialAccountsResult>("list_official_accounts"));
+    if (result) {
+      setOfficialAccounts(result);
+      if (!silent || !isSuccessStatus(result.status)) {
+        showResultNotice(t("官方账号"), result, { silentSuccess: true });
+      }
+    }
+    return result;
+  };
+
+  const refreshOfficialModelCatalog = async (silent = false, force = false) => {
+    const command = force ? "refresh_official_model_catalog" : "get_official_model_catalog_status";
+    const result = await run(() => call<CommandResult<Record<string, unknown>>>(command, force ? { force: true } : undefined));
+    if (result && !silent) showResultNotice(t("官方模型目录"), result, { silentSuccess: true });
+    return result;
+  };
+
+  const startOfficialAccountLogin = async (method: "browser" | "device", accountId = "") => {
+    const result = await run(() =>
+      call<OfficialLoginSessionResult>("start_official_account_login", { request: { method, accountId } }),
+    );
+    if (result && !isSuccessStatus(result.status)) showResultNotice(t("官方账号登录"), result);
+    return result;
+  };
+
+  const officialAccountLoginStatus = (loginId: string) =>
+    run(() => call<OfficialLoginSessionResult>("official_account_login_status", { loginId }));
+
+  const cancelOfficialAccountLogin = async (loginId: string) => {
+    const result = await run(() => call<OfficialLoginSessionResult>("cancel_official_account_login", { loginId }));
+    if (result) showResultNotice(t("官方账号登录"), result, { silentSuccess: true });
+  };
+
+  const updateOfficialAccount = async (
+    accountId: string,
+    patch: Partial<Pick<OfficialAccount, "name" | "group" | "tags" | "sort" | "enabled">>,
+  ) => {
+    const result = await run(() =>
+      call<OfficialAccountsResult>("update_official_account", { request: { accountId, patch } }),
+    );
+    if (result) {
+      setOfficialAccounts(result);
+      showResultNotice(t("官方账号"), result, { silentSuccess: true });
+    }
+    return result;
+  };
+
+  const refreshOfficialAccount = async (accountId: string) => {
+    const result = await run(() =>
+      call<OfficialAccountsResult>("refresh_official_account", { request: { accountId } }),
+    );
+    if (result) {
+      setOfficialAccounts(result);
+      showResultNotice(t("刷新官方账号"), result);
+    }
+    return result;
+  };
+
+  const switchOfficialAccount = async (accountId: string) => {
+    let confirmRestart = false;
+    let discardLiveConflict = false;
+    let result = await run(() =>
+      call<OfficialAccountsResult>("switch_official_account", {
+        request: { accountId, confirmRestart, discardLiveConflict },
+      }),
+    );
+    if (!result) return null;
+    if (result.status === "needs_confirmation") {
+      if (!await appConfirm(result.message)) return result;
+      confirmRestart = true;
+      result = await run(() =>
+        call<OfficialAccountsResult>("switch_official_account", {
+          request: { accountId, confirmRestart, discardLiveConflict },
+        }),
+      );
+      if (!result) return null;
+    }
+    if (result.status === "conflict") {
+      if (await appConfirm(`${result.message}\n\n${t("忽略当前 auth.json 的身份冲突并继续切换？")}`)) {
+        discardLiveConflict = true;
+        result = await run(() =>
+          call<OfficialAccountsResult>("switch_official_account", {
+            request: { accountId, confirmRestart: true, discardLiveConflict },
+          }),
+        );
+        if (!result) return null;
+      }
+    }
+    setOfficialAccounts(result);
+    if (isSuccessStatus(result.status)) {
+      await refreshSettings(true);
+      await refreshRelayFiles(true);
+      await refreshOfficialModelCatalog(true);
+    }
+    showResultNotice(t("切换官方账号"), result);
+    if (confirmRestart && result.restartRequired) await restart();
+    return result;
+  };
+
+  const deleteOfficialAccount = async (account: OfficialAccount) => {
+    if (!await appConfirm(tf("删除官方账号“{0}”？此操作会同时删除本机保存的加密登录信息。", [maskAccountName(account.name || account.email)]))) return;
+    const result = await run(() =>
+      call<OfficialAccountsResult>("delete_official_account", { request: { accountId: account.id } }),
+    );
+    if (result) {
+      setOfficialAccounts(result);
+      showResultNotice(t("删除官方账号"), result);
+    }
+  };
+
+  const importOfficialAccounts = async (password: string) => {
+    let selected: unknown;
+    try {
+      selected = await open({
+        directory: false,
+        multiple: true,
+        title: t("导入官方账号"),
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+    } catch (error) {
+      showNotice(t("导入官方账号"), stringifyError(error), "failed");
+      return null;
+    }
+    const paths = Array.isArray(selected) ? selected : typeof selected === "string" ? [selected] : [];
+    if (!paths.length) return null;
+    const result = await run(() =>
+      call<OfficialAccountsResult>("import_official_accounts", { request: { paths, password } }),
+    );
+    if (result) {
+      setOfficialAccounts(result);
+      showResultNotice(t("导入官方账号"), result);
+    }
+    return result;
+  };
+
+  const exportOfficialAccounts = async (accountIds: string[], password: string) => {
+    let path: string | null;
+    try {
+      path = await saveDialog({
+        title: t("导出官方账号加密备份"),
+        defaultPath: "codex-plus-plus-official-accounts.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+    } catch (error) {
+      showNotice(t("导出官方账号"), stringifyError(error), "failed");
+      return null;
+    }
+    if (!path) return null;
+    const result = await run(() =>
+      call<OfficialAccountsResult>("export_official_accounts", {
+        request: { accountIds, path, password },
+      }),
+    );
+    if (result) showResultNotice(t("导出官方账号"), result);
+    return result;
   };
 
   const refreshRelayFiles = async (silent = false) => {
@@ -3560,6 +3721,13 @@ export function App() {
 
   // 标题：Agent 自己的页面用 Agent 名字（页面在下面的胶囊里），设置模式用分类名，其余用页面名。
   const settingsEntries = settingsNavEntries(true);
+  const officialAccountActions: OfficialAccountActions = {
+    refreshOfficialAccounts, refreshOfficialModelCatalog, startOfficialAccountLogin,
+    officialAccountLoginStatus, cancelOfficialAccountLogin, updateOfficialAccount,
+    refreshOfficialAccount, switchOfficialAccount, deleteOfficialAccount,
+    importOfficialAccounts, exportOfficialAccounts, openExternalUrl,
+    showMessage: actions.showMessage, saveSettingsValue: actions.saveSettingsValue,
+  };
   const settingsEntryKey = settingsModeRoutes.has(route) ? activeSettingsEntry(settingsEntries, route, settingsSections) : null;
   const agentPageGroups = agentTabGroups(navigationSections, routeTool, activeTool).flatMap((entry) => entry.routes);
   const onAgentPage = !isGlobalPage && !settingsModeRoutes.has(route) && agentPageGroups.length > 1;
@@ -3925,8 +4093,20 @@ export function App() {
               onOpenAgent={(agent) => void switchTool(agent, agentHomeRoute[agent] ?? "relay")}
             />
           ) : null}
-          {gatewayTabByRoute[route] ? (
+          {gatewayTabByRoute[route] && route === "gatewayProviders" && localOfficialAccountsOpen ? (
+            <LocalOfficialAccountsScreen
+              actions={officialAccountActions}
+              form={settingsForm}
+              onBack={() => setLocalOfficialAccountsOpen(false)}
+              onFormChange={setSettingsForm}
+              result={officialAccounts}
+            />
+          ) : gatewayTabByRoute[route] ? (
             <GatewayPage
+              onOpenLocalOfficialAccounts={() => {
+                setLocalOfficialAccountsOpen(true);
+                void refreshOfficialAccounts(true);
+              }}
               extraSettings={
                 // 这块和设置页同一个按需加载的模块：网关页已经显示出来了，等它时不再把整页换成占位。
                 <Suspense fallback={null}>
