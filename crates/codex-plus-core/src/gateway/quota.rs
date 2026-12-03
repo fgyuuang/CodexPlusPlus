@@ -158,10 +158,7 @@ pub fn record_for_relay(relay: &RelayProfile, quota: ProviderQuota) {
 pub fn quota_for_relay(relay: &RelayProfile) -> Option<ProviderQuota> {
     let credential = relay.credential_ref();
     let key = if crate::official_login::member_uses_official_login_transport(relay) {
-        official_quota_key(relay).or_else(|| {
-            let resolved = crate::native_auth::resolve_profile_credentials(relay).ok()?;
-            official_quota_key(&resolved)
-        })?
+        official_quota_key(relay)?
     } else {
         credential.clone()
     };
@@ -192,7 +189,15 @@ pub(super) fn official_quota_key(relay: &RelayProfile) -> Option<String> {
             .filter(|id| !id.trim().is_empty())
             .map(|id| format!("chatgpt-vault:{id}"));
     }
-    crate::native_auth::account_scope(&relay.auth_contents).map(|scope| format!("chatgpt:{scope}"))
+    crate::native_auth::account_scope(&relay.auth_contents)
+        .or_else(|| {
+            if relay.official_account_ref.trim().is_empty() {
+                return None;
+            }
+            let resolved = crate::native_auth::resolve_profile_credentials(relay).ok()?;
+            crate::native_auth::account_scope(&resolved.auth_contents)
+        })
+        .map(|scope| format!("chatgpt:{scope}"))
 }
 
 /// 这个账号（或供应商）最紧的一个额度窗口用了百分之多少；已过重置时间的窗口不算。查不到返回 None。

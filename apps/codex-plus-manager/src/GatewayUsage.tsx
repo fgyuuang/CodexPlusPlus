@@ -31,6 +31,7 @@ import {
 } from "./gateway-model";
 import { AGENT_ICONS, Avatar, type Notify, type Run } from "./gateway-ui";
 import { successRate } from "./hub-overview-model";
+import { onTabListKeyDown } from "./tablist-keys";
 import { openRequestLog } from "./UsageTabs";
 import { TopbarActions } from "./TopbarActions";
 import { cachedProviderBalances, loadProviderBalances, subscribeProviderBalances } from "./provider-balances";
@@ -204,9 +205,9 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
       <CxSection
         aside={
           <>
-            <nav aria-label={t("明细")} className="tp-tabs cx-pills gw-split-pills" role="tablist">
+            <nav aria-label={t("明细")} className="tp-tabs cx-pills gw-split-pills" onKeyDown={onTabListKeyDown} role="tablist">
               {([["provider", t("按供应商")], ["model", t("按模型")], ["agent", t("按 Agent")]] as const).filter(([id]) => !codexOnly || id !== "agent").map(([id, label]) => (
-                <button aria-selected={split === id} data-active={split === id} key={id} onClick={() => setSplit(id)} role="tab" type="button">{label}</button>
+                <button aria-selected={split === id} data-active={split === id} key={id} onClick={() => setSplit(id)} role="tab" tabIndex={split === id ? 0 : -1} type="button">{label}</button>
               ))}
             </nav>
             {/* 清空是少用的破坏性操作：收进三点菜单，确认框保留。 */}
@@ -257,7 +258,7 @@ export function UsageView({ payload, busy, run, notify }: { payload: GatewayPayl
                       ? { relayId: group.key, relayLabel: name, range }
                       : { relayUnknown: true, relayLabel: t("未知"), range }
                     : { model: group.key, range })}
-                onKeyDown={(event) => { if (event.key === "Enter") (event.currentTarget as HTMLElement).click(); }}
+                onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.currentTarget.click(); } }}
                 role="button"
                 tabIndex={0}
                 title={t("查看这些请求")}

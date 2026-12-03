@@ -116,7 +116,7 @@ test("Fast flows into new-chat descriptors without changing native names or reas
     structuredClone,
     modelReasoningEfforts: () => { throw new Error("Fast does not configure reasoning choices"); },
   });
-  vm.runInContext(["applyCodexPlusModelMetadata", "codexPlusModelDescriptor", "codexPlusModelServiceTiers", "codexPlusModelInputModalities", "codexPlusModelImageDetailOriginal"]
+  vm.runInContext(["applyCodexPlusModelMetadata", "codexPlusModelDescriptor", "codexPlusModelDisplayName", "codexPlusModelServiceTiers", "codexPlusModelInputModalities", "codexPlusModelImageDetailOriginal"]
     .map((name) => extract(fragment("70-model-catalog.js"), name)).join("\n"), context);
   const descriptor = { displayName: "Native Grok", description: "Native details", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] };
   const original = structuredClone(descriptor);

@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 import { parse } from "@babel/parser";
 import { transformSync } from "esbuild";
 
-const source = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+const source = readFileSync(new URL("./LocalOfficialAccountsScreen.tsx", import.meta.url), "utf8");
 const ast = parse(source, { sourceType: "module", plugins: ["typescript", "jsx"] });
 type AstNode = Record<string, unknown>;
 const expressions: string[] = [];

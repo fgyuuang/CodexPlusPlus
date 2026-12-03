@@ -4,12 +4,13 @@ import vm from "node:vm";
 import test from "node:test";
 import ts from "typescript";
 import { normalizeAggregateMembers, normalizeAggregateDefaultRelayId, isAggregateProfile, isOfficialLoginMemberProfile } from "./aggregate-members.ts";
+import { isAggregateRelayProfile } from "./relay-local-proxy.ts";
 import { clampAggregateRoutePriority } from "./aggregate-routes.ts";
 
 const source = readFileSync(new URL("./relay-profile-editing.ts", import.meta.url), "utf8");
 const ast = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const names = ["aggregateMemberCandidates", "normalizeAggregateConfig", "normalizeAggregateRelayProfile",
-  "isApiRelayProfile", "isOfficialLoginProfile", "isAggregateRelayProfile", "isCliproxyManagedProfile",
+  "isApiRelayProfile", "isOfficialLoginProfile", "isCliproxyManagedProfile",
   "isNewapiManagedProfile", "clampAggregateWeight"];
 const functions = names.map((name) => {
   const declaration = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name);
@@ -20,7 +21,7 @@ const compiled = ts.transpileModule(functions.join("\n"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 const context = vm.createContext({ exports: {},
-  clampAggregateRoutePriority, normalizeAggregateMembers, normalizeAggregateDefaultRelayId, isAggregateProfile, isOfficialLoginMemberProfile,
+  clampAggregateRoutePriority, normalizeAggregateMembers, normalizeAggregateDefaultRelayId, isAggregateProfile, isOfficialLoginMemberProfile, isAggregateRelayProfile,
   aggregateStrategyOptions: [{ value: "failover" }],
   officialLoginModelList: () => [],
   inferAggregateModelList: (profile: any) => profile.modelList,
@@ -74,7 +75,7 @@ test("existing profiles remain referenced even when not selectable, while missin
 
 
 test("legacy login-sync data survives aggregate normalization while its inactive control stays hidden", () => {
-  const appAst = ts.createSourceFile("App.tsx", readFileSync(new URL("./App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const appAst = ts.createSourceFile("App.tsx", readFileSync(new URL("./RelayEditor.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const editor = appAst.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "AggregateRelayProfileEditor");
   assert.ok(editor);
   const editorText = editor.getText(appAst);

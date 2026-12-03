@@ -3391,7 +3391,8 @@ export function App() {
       const previous = payload?.gateway.bindings?.codex;
       // 在列表里点了某个共享供应商的「使用」：默认模型换成它的；其余接入设置沿用上次的。
       const draft = { ...draftFromBinding(previous), ...(model ? { model } : {}) };
-      const issue = validateDraft(draft, payload);
+      const native = payload?.agents?.find((agent) => agent.agent === "codex")?.nativeModels;
+      const issue = validateDraft(draft, payload, undefined, null, native);
       if (issue) {
         await showNotice(t("切换到本地服务"), t(issue), "failed");
         void navigate(issue.includes("共享供应商是空的") ? "relay" : "gateway");

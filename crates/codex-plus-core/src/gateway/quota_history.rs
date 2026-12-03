@@ -29,11 +29,9 @@ fn database_path() -> std::path::PathBuf {
 
 fn scope_parts(relay: &RelayProfile) -> Option<(String, String)> {
     if crate::official_login::member_uses_official_login_transport(relay) {
-        if super::official_accounts::is_reference(relay) {
-            return super::quota::official_quota_key(relay).map(|scope| ("official".into(), scope));
-        }
-        return crate::native_auth::account_scope(&relay.auth_contents)
-            .map(|scope| ("official".into(), scope));
+        let key = super::quota::official_quota_key(relay)?;
+        let scope = key.strip_prefix("chatgpt:").unwrap_or(&key);
+        return Some(("official".into(), scope.to_string()));
     }
     if let Some(kind) = super::accounts::relay_account_kind(relay) {
         let field = match kind.as_str() {
