@@ -123,7 +123,7 @@ test("Codex 可把当前登录账号的同名模型切换为自动组默认模�
   const binding = bindingFromDraft(draft, previous, item);
   assert.equal(binding.model, `codex-plus-auto/${slug}`);
   assert.equal(binding.defaultModelSelection, null);
-  const missing = "供应商池里没有这个模型";
+  const missing = "共享供应商里没有这个模型";
   assert.equal(validateDraft(draft, data), missing, "仅识别 Codex 原生模型的自动组别名");
   assert.equal(validate("codex-plus-auto/unknown"), missing);
   assert.equal(validate(draft.model, ["glm"]), missing);
@@ -861,8 +861,9 @@ test("共享供应商：编辑在标题栏、各处编辑是图标按钮；已�
   const form = readFileSync(new URL("./ProviderFormDialog.tsx", import.meta.url), "utf8");
   assert.match(form, /savedKeys\.map\(\(key\) => <span className="pf-chip" key=\{key\.id\}><span className="pf-mono">\{key\.masked\}<\/span><\/span>\)/);
   // Key 池健康状态里的 Key 标识换成打码后的 Key；单 Key 时 Key 池记作 primary。
-  const saved = [{ id: "key-1", masked: "sk-alp…AAAA" }, { id: "key-2", masked: "sk-bra…BBBB" }];
-  assert.equal(keyLabel(saved, "key-2"), "sk-bra…BBBB");
+  const saved = [{ id: "key-1", masked: "sk-alp…AAAA" }, { id: "key-2", name: "146", masked: "sk-bra…BBBB" }];
+  assert.equal(keyLabel(saved, "key-2"), "146");
+  assert.equal(keyLabel([{ id: "key-2", masked: "sk-bra…BBBB" }], "key-2"), "sk-bra…BBBB");
   assert.equal(keyLabel(saved, "primary"), "primary");
   assert.equal(keyLabel([saved[0]], "primary"), "sk-alp…AAAA");
   assert.equal(keyLabel(undefined, "key-9"), "key-9");
