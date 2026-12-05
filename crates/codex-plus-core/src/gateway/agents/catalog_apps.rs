@@ -1729,6 +1729,8 @@ mod tests {
                     reasoning_levels: Vec::new(),
                     input_modalities: Vec::new(),
                     supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
@@ -1737,6 +1739,8 @@ mod tests {
                     reasoning_levels: Vec::new(),
                     input_modalities: Vec::new(),
                     supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
             ],
         }

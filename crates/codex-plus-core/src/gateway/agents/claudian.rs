@@ -290,6 +290,8 @@ mod tests {
                 id: "api/model".into(),
                 display_name: "API model".into(),
                 context_window: Some(200_000),
+                max_output_tokens: None,
+                default_reasoning_level: None,
                 reasoning_levels: vec!["high".into()],
                 input_modalities: vec!["text".into()],
                 supports_reasoning: true,

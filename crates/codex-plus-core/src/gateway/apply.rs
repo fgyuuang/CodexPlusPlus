@@ -26,7 +26,7 @@ use crate::gateway::route::{self, binding_default_model};
 use crate::gateway::store::{
     AgentBinding, AutoGroupSettings, GROUP_MODEL_PREFIX, GatewayGroup, GatewayProvider,
     GatewaySettings, GatewayStore, GroupMember, GroupMode, GroupSticky,
-    NATIVE_CODEX_ACCOUNT_FALLBACK_NAME, ProviderPrice, new_client_token,
+    NATIVE_CODEX_ACCOUNT_FALLBACK_NAME, ProviderPrice, ProviderPriceArchive, new_client_token,
 };
 use crate::settings::{
     BackendSettings, RelayApiKey, RelayMode, RelayProfile, RelayProtocol, SettingsStore,
@@ -1058,6 +1058,10 @@ fn catalog_ui_fields(entry: &Value) -> Map<String, Value> {
         // 纯文本模型也宣称收图，供应商里声明了收图的模型反而丢掉声明。
         "input_modalities",
         "supports_image_detail_original",
+        // 单次输出上限：写 DSH/Pi 配置时优先用它，没有才按窗口推算。
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output_tokens",
     ] {
         if let Some(value) = entry.get(key).filter(|value| !value.is_null()) {
             fields.insert(key.to_string(), value.clone());
@@ -1087,6 +1091,12 @@ pub struct ModelEntryCatalogCaps {
     pub input_modalities: Vec<String>,
     /// 目录条目的 `supported_reasoning_levels` 是否非空（模型组取第一个成员，与目录一致）。
     pub reasoning: bool,
+    /// 目录条目的 `default_reasoning_level`：选择器的初始档。取第一个声明了它的成员，
+    /// 且必须落在该项自己的档位表里（写进 DSH 配置时，不在表里会让整条路由不可用）。
+    pub default_reasoning_level: Option<String>,
+    /// 目录条目的单次输出上限：多家声明过的取最小值（与窗口取最小一致，宁小勿大）。
+    /// 都没声明时为空，写入端再按窗口推算。
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Agent 模型列表里一项的输入模态与思考能力：与同一轮写入的网关目录一致。
@@ -1141,26 +1151,53 @@ pub fn model_entry_catalog_caps(
         .filter(|modality| !modality.is_empty())
         .map(str::to_string)
         .collect();
-    let reasoning = member_fields
+    // 该项声明的思考档位名（模型组取第一个成员，与目录口径一致）。
+    let declared_levels: Vec<String> = member_fields
         .first()
         .and_then(|fields| fields.get("supported_reasoning_levels"))
         .and_then(Value::as_array)
-        .is_some_and(|levels| {
-            levels.iter().any(|level| {
-                level
-                    .as_str()
-                    .map(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        level
-                            .get("effort")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| !name.trim().is_empty())
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(|level| {
+                    level.as_str().or_else(|| {
+                        level.get("effort").and_then(Value::as_str)
                     })
-            })
-        });
+                })
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let reasoning = !declared_levels.is_empty();
+    // 默认档：取第一个声明了它的成员，且必须落在上面那张表里——不在表里的档位写进
+    // DSH 配置会让整条路由不可用，宁可不给。
+    let default_reasoning_level = member_fields
+        .iter()
+        .find_map(|fields| {
+            fields
+                .get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|level| !level.is_empty())
+                .map(str::to_string)
+        })
+        .filter(|level| declared_levels.iter().any(|known| known == level));
+    // 输出上限：多家声明过的取最小值，与窗口取最小一致（宁小勿大，保证每家都装得下）。
+    let max_output_tokens = member_fields
+        .iter()
+        .filter_map(|fields| {
+            ["max_output_tokens", "max_completion_tokens", "output_tokens"]
+                .iter()
+                .find_map(|key| fields.get(*key).and_then(Value::as_u64))
+        })
+        .min();
     ModelEntryCatalogCaps {
         input_modalities,
         reasoning,
+        default_reasoning_level,
+        max_output_tokens,
     }
 }
 
@@ -1234,7 +1271,7 @@ fn open_image_capability(fields: &mut Map<String, Value>, image_members: &[Map<S
 
 /// 模型 ID 的显示写法，和管理器界面一致：品牌词按正式写法（GPT、DeepSeek、GLM），
 /// `v4`、`k2` 这类字母 + 数字大写，其余首字母大写。已经带大写的原样保留。
-fn pretty_model_name(model: &str) -> String {
+pub(crate) fn pretty_model_name(model: &str) -> String {
     const WORDS: &[(&str, &str)] = &[
         ("gpt", "GPT"),
         ("glm", "GLM"),
@@ -3207,6 +3244,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
         custom_headers: None,
     }, Vec::new())?;
@@ -3266,6 +3304,7 @@ pub fn copy_grok_profile(
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
         custom_headers: None,
     }, Vec::new())?;
@@ -3582,6 +3621,9 @@ pub struct ProviderInput {
     /// 转发前移除顶层 `include` 里的 `output.encrypted_content`；不传表示不改。
     #[serde(default)]
     pub strip_responses_output_encrypted_content: Option<bool>,
+    /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不传表示不改（编辑时保留原来的）。
+    #[serde(default)]
+    pub image_compress: Option<bool>,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）；不传表示不改。
     #[serde(default)]
     pub disable_tool_search: Option<bool>,
@@ -3647,6 +3689,7 @@ fn build_relay(
     relay.strip_responses_output_encrypted_content = input
         .strip_responses_output_encrypted_content
         .unwrap_or(false);
+    relay.image_compress = input.image_compress.unwrap_or(false);
     relay.disable_tool_search = input.disable_tool_search.unwrap_or(false);
     // 存盘前的规范化会再按 relay_headers 校验一次。
     relay.custom_headers = custom_headers;
@@ -3851,6 +3894,9 @@ fn update_provider_in(
         if let Some(value) = input.strip_responses_output_encrypted_content {
             provider.relay.strip_responses_output_encrypted_content = value;
         }
+        if let Some(value) = input.image_compress {
+            provider.relay.image_compress = value;
+        }
         if let Some(value) = input.disable_tool_search {
             provider.relay.disable_tool_search = value;
         }
@@ -3920,6 +3966,10 @@ fn update_provider_in(
         relay.strip_responses_output_encrypted_content =
             provider.relay.strip_responses_output_encrypted_content;
     }
+    // 没传「大图压缩」时沿用原来的选择。
+    if input.image_compress.is_none() {
+        relay.image_compress = provider.relay.image_compress;
+    }
     // 没传「不发 tool_search」时沿用原来的选择。
     if input.disable_tool_search.is_none() {
         relay.disable_tool_search = provider.relay.disable_tool_search;
@@ -3929,6 +3979,7 @@ fn update_provider_in(
         provider.newapi_access = None;
     }
     provider.relay = relay;
+    crate::gateway::credentials::ensure_enabled_credential(provider);
     provider.price = clean_price(input.price.clone());
     if let Some(prices) = &input.model_prices {
         provider.model_prices = clean_model_prices(prices.clone());
@@ -4037,10 +4088,10 @@ fn clean_new_key(key: &str) -> anyhow::Result<String> {
 }
 
 /// 找到要改 Key 的供应商；订阅账号这类不用 Key 的报错。
-fn keyed_relay_mut<'a>(
+fn keyed_provider_mut<'a>(
     gateway: &'a mut GatewaySettings,
     id: &str,
-) -> anyhow::Result<&'a mut RelayProfile> {
+) -> anyhow::Result<&'a mut GatewayProvider> {
     let Some(provider) = gateway
         .providers
         .iter_mut()
@@ -4053,7 +4104,14 @@ fn keyed_relay_mut<'a>(
         bail!("这个供应商不用 API Key（订阅账号请重新登录）");
     }
     ensure_named_keys(&mut provider.relay);
-    Ok(&mut provider.relay)
+    Ok(provider)
+}
+
+fn keyed_relay_mut<'a>(
+    gateway: &'a mut GatewaySettings,
+    id: &str,
+) -> anyhow::Result<&'a mut RelayProfile> {
+    Ok(&mut keyed_provider_mut(gateway, id)?.relay)
 }
 
 /// 改完 Key 后整理：当前选中的 Key 被删时换成第一个，`api_key` 跟上，导入时带的 auth / config 文本同步。
@@ -4133,11 +4191,17 @@ pub fn delete_provider_key(
     key_id: &str,
 ) -> anyhow::Result<GatewaySettings> {
     store.update(|gateway| {
-        let relay = keyed_relay_mut(gateway, id)?;
-        let Some(position) = relay.api_keys.iter().position(|entry| entry.id == key_id) else {
+        let provider = keyed_provider_mut(gateway, id)?;
+        let Some(position) = provider
+            .relay
+            .api_keys
+            .iter()
+            .position(|entry| entry.id == key_id)
+        else {
             bail!("这个 Key 已经不在了，刷新后再试");
         };
-        let remaining = relay
+        let remaining = provider
+            .relay
             .api_keys
             .iter()
             .filter(|entry| entry.id != key_id && !entry.api_key.trim().is_empty())
@@ -4145,8 +4209,12 @@ pub fn delete_provider_key(
         if remaining == 0 {
             bail!("至少要保留一个 Key；要换掉它请用「替换」");
         }
-        relay.api_keys.remove(position);
-        finish_key_edit(relay)
+        provider.relay.api_keys.remove(position);
+        finish_key_edit(&mut provider.relay)?;
+        provider.credentials.settings.remove(key_id);
+        provider.credentials.order.retain(|item| item != key_id);
+        crate::gateway::credentials::ensure_enabled_credential(provider);
+        Ok(())
     })?;
     forget_key_state(id, key_id);
     store.load()
@@ -4460,6 +4528,23 @@ pub fn delete_provider(store: &GatewayStore, id: &str) -> anyhow::Result<Gateway
 pub(crate) fn forget_provider_in(gateway: &mut GatewaySettings, id: &str) -> bool {
     {
         let before = gateway.providers.len();
+        // 先把价格存档：删掉（账号退出登录、直连供应商没了等）后「用量」里的旧记录
+        // 还能按原价估算费用。只存价格，不存凭据等连接资料。
+        for provider in gateway
+            .providers
+            .iter()
+            .filter(|provider| provider.relay.id == id)
+        {
+            if provider.price.is_some() || !provider.model_prices.is_empty() {
+                gateway.forgotten_prices.insert(
+                    provider.relay.id.clone(),
+                    ProviderPriceArchive {
+                        price: provider.price.clone(),
+                        model_prices: provider.model_prices.clone(),
+                    },
+                );
+            }
+        }
         gateway.providers.retain(|provider| provider.relay.id != id);
         if gateway.providers.len() == before {
             return false;
@@ -5359,6 +5444,7 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
+                image_compress: None,
                 disable_tool_search: None,
                 custom_headers: None,
             },
@@ -5408,6 +5494,7 @@ mod tests {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
+                image_compress: None,
                 disable_tool_search: None,
                 custom_headers: None,
             },

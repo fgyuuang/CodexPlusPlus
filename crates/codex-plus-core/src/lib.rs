@@ -154,6 +154,7 @@ pub mod test_sandbox;
 pub mod user_dirs;
 pub mod tools;
 pub mod update;
+pub mod image_compress;
 pub mod upstream_model_meta;
 pub mod upstream_worktree;
 pub mod user_scripts;

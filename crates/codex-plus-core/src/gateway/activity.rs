@@ -331,6 +331,7 @@ mod tests {
             sticky_ttl: None,
             preferred: None,
             hold_on_switch: false,
+            disable_on_auth_error: false,
             candidates: vec![],
             cooling: None,
             waiting: vec![],

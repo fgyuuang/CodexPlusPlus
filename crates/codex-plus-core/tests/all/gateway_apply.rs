@@ -179,6 +179,7 @@ fn deepseek_input() -> ProviderInput {
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
         custom_headers: None,
     }
@@ -204,6 +205,7 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
         custom_headers: None,
     };
@@ -2227,6 +2229,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             subscription_policy: None,
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
+            image_compress: None,
             disable_tool_search: None,
             custom_headers: None,
         },
@@ -2440,6 +2443,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 subscription_policy: None,
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
+                image_compress: None,
                 disable_tool_search: None,
                 custom_headers: None,
             },
@@ -5469,6 +5473,7 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
         custom_headers: None,
     };
@@ -5663,6 +5668,7 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
         custom_headers: None,
     };
@@ -6190,6 +6196,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             subscription_policy: None,
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
+            image_compress: None,
             disable_tool_search: None,
             custom_headers: None,
         },

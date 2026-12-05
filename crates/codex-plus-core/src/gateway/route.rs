@@ -74,6 +74,8 @@ pub struct RoutePlan {
     /// 候选为空时，冷却中的 Key（按恢复先后排）：最早的那个很快恢复时，候选循环等一等再试它，
     /// 不马上回本地 429（#2802）。有可用候选时为空。
     pub waiting: Vec<WaitingCandidate>,
+    /// 本次路由沿用的网关 Key 策略：认证失败（401/403）时是否自动停用 Key（#3386）。
+    pub disable_on_auth_error: bool,
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -620,6 +622,28 @@ pub fn model_entry_window(
         .min()
 }
 
+/// Agent 模型列表里一项的显示名覆盖：它实际会发到的各家里，modelMetadata 写了 display_name 的
+/// 取第一家（与窗口、思考档位同一套成员展开）。都没写返回 None，调用方回落到组名或裸 id。
+pub fn model_entry_display_name(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<String> {
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .find_map(|(relay, upstream)| {
+            let slug = crate::model_suffix::parse_model_suffix(upstream.trim()).0;
+            let map = crate::relay_config::parse_model_metadata_map(&relay.model_metadata).ok()?;
+            let metadata = map.get(&slug.to_ascii_lowercase())?;
+            metadata
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+}
+
 /// 这一项只发给官方账号供应商时，本机 Codex 官方缓存给这些模型的窗口（取最小）。
 /// 有一家不是官方账号、或缓存里没有这个模型时返回 None，不替别家猜窗口（#3161）。
 pub fn official_native_window(
@@ -941,16 +965,34 @@ pub(super) fn retired_codex_model(
         && !codex_model_available(gateway, binding, model)
 }
 
+/// #3445：登记的选择失效（供应商被编辑 / 重建、与上游自带的同名条目冲突等）不代表模型死了——
+/// 只要池里仍有供应商把它当模型名声明（或组还能展开），它照常能路由，就不能从模型列表里剔除；
+/// 只有真的没人服务了才判不可用（写 patch 与 `GET /gw/<agent>/v1/models` 共用本判断）。
+fn listed_unavailable(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+    if !unavailable_registered_model(gateway, binding, model) {
+        return false;
+    }
+    if let Some(group) = group_by_model(gateway, model) {
+        return expand_group(gateway, binding, group, 0, &mut Vec::new(), false).is_empty();
+    }
+    !declared_by_any(&binding_pool_relays(gateway, binding), model)
+}
+
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
 pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut models = Vec::new();
     let default = binding_default_model(gateway, binding);
-    if !default.is_empty() && !unavailable_registered_model(gateway, binding, &default) {
+    if !default.is_empty() && !listed_unavailable(gateway, binding, &default) {
         models.push(default);
     }
     let unlisted = unlisted_members(gateway);
     for model in pool_models(gateway, binding) {
-        if unavailable_registered_model(gateway, binding, &model) {
+        // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
+        // 限定名一并列出——客户端历史上选过的那份不应消失（见
+        // `generic_agent_catalog_retains_available_historical_selection`）。
+        let stale_but_served = unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model);
+        if listed_unavailable(gateway, binding, &model) {
             for relay in binding_pool_relays(gateway, binding) {
                 if serves(relay, &model)
                     && let Some(pinned) = qualified_catalog_model(gateway, binding, relay, &model)
@@ -961,12 +1003,23 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
                 }
             }
         } else if !is_disabled_group_model(gateway, &model) && !models.contains(&model) {
+            let qualifieds: Vec<String> = if stale_but_served {
+                binding_pool_relays(gateway, binding)
+                    .into_iter()
+                    .filter(|relay| serves(relay, &model))
+                    .filter_map(|relay| qualified_catalog_model(gateway, binding, relay, &model))
+                    .filter(|pinned| !unlisted.contains(&pinned.to_ascii_lowercase()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             models.push(model);
+            models.extend(qualifieds);
         }
     }
     for model in binding.declared_models() {
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model)
             && !models.contains(&model)
         {
             models.push(model);
@@ -975,10 +1028,8 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     for selection in &binding.model_selections {
         let model = selection.model_name();
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
-            && !models
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(&model))
+            && !listed_unavailable(gateway, binding, &model)
+            && !models.iter().any(|known| known.eq_ignore_ascii_case(&model))
         {
             models.push(model);
         }
@@ -1006,7 +1057,10 @@ fn drop_bare_duplicates_of_pinned(
                 .find(|known| known.eq_ignore_ascii_case(&upstream))?;
             (serving_count(&relays, &bare) == 1
                 && !bare.eq_ignore_ascii_case(&default)
-                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare)))
+                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare))
+                // #3445：裸名上的登记选择已失效但模型仍被服务时，历史选择不该被当成
+                // 冗余重复剔除——裸名与限定名都保留。
+                && !unavailable_registered_model(gateway, binding, &bare))
             .then(|| bare.to_ascii_lowercase())
         })
         .collect();
@@ -1672,15 +1726,35 @@ fn expand_group(
     }
     visiting.push(group.id.clone());
     let mut relays: Vec<(RelayProfile, String)> = Vec::new();
+    let auto_pool = group
+        .id
+        .starts_with(AUTO_GROUP_PREFIX)
+        .then(|| binding_pool_relays(gateway, binding));
     for member in ordered_members(group, advance) {
-        for (relay, model) in expand_model(
-            gateway,
-            binding,
-            member.model.trim(),
-            depth + 1,
-            visiting,
-            advance,
-        ) {
+        let candidates = if let Some(pool) = &auto_pool {
+            // Generated members already identify a provider. Another provider
+            // may publish the full qualified string as its own model name.
+            member
+                .model
+                .split_once('/')
+                .and_then(|(id, upstream)| {
+                    pool.iter()
+                        .find(|relay| relay.id == id && serves(relay, upstream))
+                        .map(|relay| ((**relay).clone(), upstream.to_string()))
+                })
+                .into_iter()
+                .collect()
+        } else {
+            expand_model(
+                gateway,
+                binding,
+                member.model.trim(),
+                depth + 1,
+                visiting,
+                advance,
+            )
+        };
+        for (relay, model) in candidates {
             if !relays
                 .iter()
                 .any(|(known, known_model)| known.id == relay.id && *known_model == model)
@@ -2301,6 +2375,7 @@ fn resolve_plan_with(
         candidates,
         cooling,
         waiting: waiting_candidates,
+        disable_on_auth_error: gateway.key_policy.disable_on_auth_error,
     })
 }
 
@@ -2308,6 +2383,23 @@ fn resolve_plan_with(
 mod tests {
     use super::*;
     use crate::settings::RelayMode;
+
+    #[test]
+    fn model_entry_display_name_prefers_model_metadata_over_bare_id() {
+        // #3444 / #3455：裸模型在 modelMetadata 里写了 display_name 时优先使用它。
+        let mut gateway = gateway("deepseek-v4-pro");
+        gateway.providers[0].relay.model_metadata = serde_json::json!({
+            "deepseek-v4-pro": { "display_name": "DeepSeek V4 Pro Custom" }
+        })
+        .to_string();
+        let binding = gateway.binding(&ToolId::Claude).unwrap().clone();
+        assert_eq!(
+            model_entry_display_name(&gateway, &binding, "deepseek-v4-pro").as_deref(),
+            Some("DeepSeek V4 Pro Custom")
+        );
+        // 没有写 display_name 的模型返回 None，交由调用方回落默认名。
+        assert_eq!(model_entry_display_name(&gateway, &binding, "deepseek-v4-flash"), None);
+    }
 
     #[test]
     fn chat_models_leave_out_video_audio_and_embedding_models() {
@@ -3353,7 +3445,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("direct-cpa") && error.contains("不在 codex 的网关供应商池里"),
+                error.contains("direct-cpa") && error.contains("不在 codex 的共享供应商里"),
                 "{error}"
             );
 
@@ -3691,7 +3783,11 @@ mod tests {
             (model): { "input_modalities": ["text"] }
         })
         .to_string();
-        let second = provider("rank-b", model);
+        let mut second = provider("rank-b", model);
+        second.relay.model_metadata = serde_json::json!({
+            (model): { "input_modalities": ["text", "image"] }
+        })
+        .to_string();
         let mut native = provider("native", collision);
         native.relay.model_metadata = serde_json::json!({
             (collision): {
@@ -3712,6 +3808,11 @@ mod tests {
         let binding = gateway.binding(&ToolId::Claude).unwrap();
         let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
         let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(
+            routed(&gateway, model),
+            vec![pair("rank-b", model), pair("rank-a", model)]
+        );
+        assert_eq!(routed(&gateway, collision), vec![pair("native", collision)]);
         assert_eq!(metadata[model]["codex_plus_group"], "自动组");
         assert_eq!(
             metadata[model]["input_modalities"],
@@ -4591,16 +4692,9 @@ mod tests {
             .push(provider("native", "ds/deepseek-v4-pro"));
         let binding = gateway.binding(&ToolId::Claude).unwrap();
         let models = binding_exposed_models(&gateway, binding);
-        assert!(
-            !models.iter().any(|model| model == "ds/deepseek-v4-pro"),
-            "{models:?}"
-        );
-        assert!(
-            models
-                .iter()
-                .any(|model| model == "native/ds/deepseek-v4-pro"),
-            "{models:?}"
-        );
+        // #3445：登记名失效但 native 仍声明该模型，照常列出（连同 native 的限定名）。
+        assert!(models.iter().any(|model| model == "ds/deepseek-v4-pro"), "{models:?}");
+        assert!(models.iter().any(|model| model == "native/ds/deepseek-v4-pro"), "{models:?}");
         assert_eq!(
             routed(&gateway, "native/ds/deepseek-v4-pro"),
             vec![pair("native", "ds/deepseek-v4-pro")]

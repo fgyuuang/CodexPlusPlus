@@ -1039,12 +1039,15 @@ mod tests {
 
     #[test]
     fn responses_to_anthropic_request_usage_preserves_cache_presence() {
-        for (details, known) in [
-            (json!({}), false),
-            (json!({"input_tokens_details": {"cached_tokens": 0}}), true),
+        for (usage, known) in [
+            (json!({"input_tokens": 12, "output_tokens": 3}), false),
+            (
+                json!({"input_tokens": 12, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 0}}),
+                true,
+            ),
         ] {
             let mut converter = ResponsesSseToAnthropicSse::new("test-model", 0);
-            converter.finish_message(&json!({"usage":details}), &mut String::new());
+            converter.finish_message(&json!({"usage":usage}), &mut String::new());
             let usage = converter.usage().unwrap();
             assert_eq!(usage.cached_tokens, 0);
             assert_eq!(usage.cached_tokens_known, Some(known));
