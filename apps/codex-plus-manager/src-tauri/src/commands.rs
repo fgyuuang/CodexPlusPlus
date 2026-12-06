@@ -11182,9 +11182,7 @@ pub async fn request_context_preview(
     if window.label() != "main" {
         return Err("Request context previews are only available in Manager".into());
     }
-    codex_plus_core::launcher::request_context_preview(request)
-        .await
-        .map_err(|_| "Local request context preview is unavailable".into())
+    Ok(codex_plus_core::request_context_preview::control(request))
 }
 
 /// 一次读出多个供应商的独立代理（「Codex 连接 → 高级」里的供应商列表用），不再每个供应商单独请求一次。

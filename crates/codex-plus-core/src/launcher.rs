@@ -2318,7 +2318,6 @@ impl LaunchHooks for DefaultLaunchHooks {
 /// 听写 helper 的凭据文件名。Claude 汉化的注入脚本按同一路径读取，
 /// 两边改动必须同步（见 assets/claude-localization/hook.js）。
 const DICTATION_HELPER_RECEIPT: &str = "dictation-helper.json";
-const CONTEXT_PREVIEW_RECEIPT: &str = "request-context-preview-helper.json";
 
 /// helper 运行期间把端口与能力令牌写进用户态目录。
 ///
@@ -2341,42 +2340,6 @@ fn write_dictation_helper_receipt(helper_port: u16) {
         helper_port,
         crate::claude_page_host::token(),
     );
-    write_dictation_helper_receipt_at(
-        &crate::paths::default_app_state_dir().join(CONTEXT_PREVIEW_RECEIPT),
-        helper_port,
-        crate::request_context_preview::token(),
-    );
-}
-
-pub async fn request_context_preview(
-    request: crate::request_context_preview::PreviewRequest,
-) -> anyhow::Result<crate::request_context_preview::PreviewResponse> {
-    #[derive(serde::Deserialize)]
-    struct Receipt {
-        port: u16,
-        token: String,
-    }
-    let path = crate::paths::default_app_state_dir().join(CONTEXT_PREVIEW_RECEIPT);
-    let receipt: Receipt = serde_json::from_slice(&std::fs::read(path)?)?;
-    let endpoint = format!(
-        "http://127.0.0.1:{}{}",
-        receipt.port,
-        crate::request_context_preview::PATH
-    );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(2))
-        .build()?;
-    Ok(client
-        .post(endpoint)
-        .bearer_auth(receipt.token)
-        .json(&request)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
 }
 
 fn write_dictation_helper_receipt_at(path: &Path, helper_port: u16, token: &str) {
@@ -2414,10 +2377,6 @@ fn write_dictation_helper_receipt_at(path: &Path, helper_port: u16, token: &str)
 /// 误删。凭据整体只在 helper 停止时清理，与旧行为一致。
 fn remove_dictation_helper_receipt_for_port(helper_port: u16) {
     remove_dictation_helper_receipt_at_for_port(&dictation_helper_receipt_path(), helper_port);
-    remove_dictation_helper_receipt_at_for_port(
-        &crate::paths::default_app_state_dir().join(CONTEXT_PREVIEW_RECEIPT),
-        helper_port,
-    );
     remove_dictation_helper_receipt_at_for_port(&crate::claude_page_host::receipt_path(), helper_port);
 }
 
@@ -2565,15 +2524,6 @@ pub(crate) async fn handle_helper_connection_on(
         );
         stream.shutdown().await?;
         return Ok(());
-    }
-    if path == crate::request_context_preview::PATH && listener == HelperListener::Loopback {
-        return crate::request_context_preview::serve(
-            &mut stream,
-            method,
-            &request_headers,
-            &request.body,
-        )
-        .await;
     }
     if path == "/dictation/claude-stream" {
         let settings = SettingsStore::default().load().unwrap_or_default();

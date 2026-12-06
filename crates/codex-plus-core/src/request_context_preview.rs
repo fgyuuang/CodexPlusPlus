@@ -1,22 +1,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 
-pub(crate) const PATH: &str = "/internal/request-context-preview";
 const TTL: Duration = Duration::from_secs(600);
 const MAX_REQUESTS: usize = 10;
 const MAX_MESSAGES: usize = 8;
 const MAX_CHARS: usize = 320;
-static TOKEN: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    )
-});
 static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -51,8 +42,10 @@ enum Role {
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreviewResponse {
     active: bool,
+    remaining_ms: u64,
     snippets: Vec<Snippet>,
 }
 
@@ -77,26 +70,86 @@ impl Capture {
     }
 }
 
-pub(crate) fn token() -> &'static str {
-    &TOKEN
+pub(crate) fn record(agent: &str, session: &str, id: &str, body: &Value) {
+    let deadline = CAPTURE.lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .filter(|capture| capture.matches(agent, session))
+            .map(|capture| capture.deadline)
+    });
+    let Some(deadline) = deadline else { return };
+    let snippets = message_snippets(body);
+    if snippets.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = CAPTURE.lock()
+        && let Some(capture) = slot
+            .as_mut()
+            .filter(|capture| capture.deadline == deadline && capture.matches(agent, session))
+    {
+        capture.put(id, snippets);
+    }
 }
 
-pub(crate) fn record(agent: &str, session: &str, id: &str, body: &Value) {
-    let Ok(mut slot) = CAPTURE.lock() else { return };
-    if let Some(capture) = slot
-        .as_mut()
-        .filter(|capture| capture.matches(agent, session))
-    {
-        let snippets = message_snippets(body);
-        if !snippets.is_empty() {
-            capture.put(id, snippets);
-        }
+/// Withhold the whole text block on common credential syntax, before truncation.
+/// Free-form messages can still contain unmarked sensitive information.
+fn redact_excerpt(text: &str) -> Option<String> {
+    if text.len() > 32 * 1024 {
+        return None;
     }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "private key",
+        "authorization",
+        "cookie",
+        "bearer",
+        "basic ",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_key",
+        "secret_key",
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "password",
+        "passwd",
+        "credential",
+        "client_secret",
+        "secret=",
+        "token=",
+        "secret:",
+        "token:",
+        "sk-",
+        "sk_",
+        "ghp_",
+        "github_pat_",
+        "-----begin",
+        "://",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return Some("«已脱敏»".into());
+    }
+    Some(crate::config_doctor::redact_secrets(text))
 }
 
 fn message_snippets(body: &Value) -> Vec<Snippet> {
     let mut found = Vec::new();
     let mut add = |role, text: &str| {
+        // Leave one place for the newest user input even after many assistant turns.
+        if found.len() >= MAX_MESSAGES
+            || (found.len() == MAX_MESSAGES - 1
+                && matches!(role, Role::Assistant)
+                && !found
+                    .iter()
+                    .any(|snippet: &Snippet| matches!(snippet.role, Role::User)))
+        {
+            return;
+        }
+        let Some(text) = redact_excerpt(text) else {
+            return;
+        };
         let mut chars = text.chars();
         let text: String = chars.by_ref().take(MAX_CHARS).collect();
         if !text.trim().is_empty() && found.len() < MAX_MESSAGES {
@@ -110,7 +163,7 @@ fn message_snippets(body: &Value) -> Vec<Snippet> {
     match body.get("input") {
         Some(Value::String(text)) => add(Role::User, text),
         Some(Value::Array(items)) => {
-            for item in items.iter().rev().take(64) {
+            for item in items.iter().rev().take(2048) {
                 if !matches!(
                     item.get("type").and_then(Value::as_str),
                     None | Some("message")
@@ -145,18 +198,7 @@ fn message_snippets(body: &Value) -> Vec<Snippet> {
     found
 }
 
-fn authorized(method: &str, loopback: bool, headers: &str) -> bool {
-    use crate::launcher::header_value_from_headers as header;
-    method == "POST"
-        && loopback
-        && header(headers, "origin").is_none()
-        && header(headers, "authorization")
-            .as_deref()
-            .and_then(|value| value.strip_prefix("Bearer "))
-            == Some(token())
-}
-
-fn handle(request: PreviewRequest) -> PreviewResponse {
+pub fn control(request: PreviewRequest) -> PreviewResponse {
     let Ok(mut slot) = CAPTURE.lock() else {
         return PreviewResponse::default();
     };
@@ -189,6 +231,7 @@ fn handle(request: PreviewRequest) -> PreviewResponse {
         });
         return PreviewResponse {
             active: true,
+            remaining_ms: TTL.as_millis() as u64,
             ..PreviewResponse::default()
         };
     }
@@ -214,32 +257,12 @@ fn handle(request: PreviewRequest) -> PreviewResponse {
         .unwrap_or_default();
     PreviewResponse {
         active: true,
+        remaining_ms: capture
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64,
         snippets,
     }
-}
-
-pub(crate) async fn serve(
-    stream: &mut tokio::net::TcpStream,
-    method: &str,
-    headers: &str,
-    body: &[u8],
-) -> anyhow::Result<()> {
-    let loopback = stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback());
-    let (status, payload) = if !authorized(method, loopback, headers) {
-        ("403 Forbidden", Vec::new())
-    } else if let Some(request) = (body.len() <= 4096)
-        .then(|| serde_json::from_slice::<PreviewRequest>(body).ok())
-        .flatten()
-    {
-        ("200 OK", serde_json::to_vec(&handle(request))?)
-    } else {
-        ("400 Bad Request", Vec::new())
-    };
-    // No CORS or cache headers from the generic helper response writer.
-    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).as_bytes()).await?;
-    stream.write_all(&payload).await?;
-    stream.shutdown().await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -263,7 +286,7 @@ mod tests {
             {"role":"user","content":[{"type":"input_image","image_url":"private-media"},{"type":"input_text","text":snippet}]}
         ]});
         record("codex", "session", "before", &input);
-        assert!(handle(request(Action::Enable, "codex", "session", None)).active);
+        assert!(control(request(Action::Enable, "codex", "session", None)).active);
         record("claude", "session", "other-agent", &input);
         record("codex", "other", "other-session", &input);
         record("codex", "session", "evicted", &input);
@@ -272,46 +295,51 @@ mod tests {
         }
         for absent in ["before", "other-agent", "other-session", "evicted"] {
             assert!(
-                handle(request(Action::Read, "codex", "session", Some(absent)))
+                control(request(Action::Read, "codex", "session", Some(absent)))
                     .snippets
                     .is_empty()
             );
         }
-        assert!(!handle(request(Action::Read, "codex", "other", Some("0"))).active);
-        let result = handle(request(Action::Read, "codex", "session", Some("0")));
+        assert!(!control(request(Action::Read, "codex", "other", Some("0"))).active);
+        let result = control(request(Action::Read, "codex", "session", Some("0")));
         assert_eq!(result.snippets.len(), 2);
         assert_eq!(result.snippets[0].text, "previous answer");
         assert_eq!(result.snippets[1].text.chars().count(), MAX_CHARS);
         assert!(result.snippets[1].truncated);
         assert!(!serde_json::to_string(&result).unwrap().contains("private-"));
-        assert!(!handle(request(Action::Stop, "codex", "session", None)).active);
+        assert!(!control(request(Action::Stop, "codex", "session", None)).active);
         assert!(
-            handle(request(Action::Read, "codex", "session", Some("0")))
+            control(request(Action::Read, "codex", "session", Some("0")))
                 .snippets
                 .is_empty()
         );
     }
 
     #[test]
-    fn preview_requires_its_own_capability_and_rejects_browser_and_remote_requests() {
-        let line = "POST /internal/request-context-preview HTTP/1.1\r\n";
-        let headers = format!("{line}Authorization: Bearer {}\r\n", token());
-        assert!(authorized("POST", true, &headers));
-        assert!(!authorized("POST", false, &headers));
-        assert!(!authorized("GET", true, &headers));
-        assert!(!authorized("POST", true, line));
-        assert!(!authorized(
-            "POST",
-            true,
-            &format!("{headers}Origin: null\r\n")
-        ));
-        assert!(!authorized(
-            "POST",
-            true,
-            &format!(
-                "{line}Authorization: Bearer {}\r\n",
-                crate::dictation::helper_token()
-            )
-        ));
+    fn excerpts_withhold_credential_syntax_before_truncation() {
+        for text in [
+            "OPENAI_API_KEY=example-value",
+            "cookie: sample=synthetic",
+            "https://example.invalid/?token=synthetic",
+            "Authorization: Bearer example-value",
+            "-----BEGIN PRIVATE KEY-----\nsynthetic\n-----END PRIVATE KEY-----",
+        ] {
+            assert_eq!(redact_excerpt(text).as_deref(), Some("«已脱敏»"));
+        }
+        assert_eq!(redact_excerpt(&"x".repeat(32 * 1024 + 1)), None);
+        assert_eq!(
+            redact_excerpt("ordinary message").as_deref(),
+            Some("ordinary message")
+        );
+    }
+
+    #[test]
+    fn most_recent_user_input_is_kept_after_tool_output_and_assistant_messages() {
+        let mut items = vec![json!({"role":"user","content":"the new question"})];
+        items.extend((0..80).map(|_| json!({"type":"function_call_output","output":"private"})));
+        items.extend((0..12).map(|_| json!({"role":"assistant","content":"working"})));
+        let snippets = message_snippets(&json!({"input": items}));
+        assert_eq!(snippets.len(), MAX_MESSAGES);
+        assert_eq!(snippets[0].text, "the new question");
     }
 }

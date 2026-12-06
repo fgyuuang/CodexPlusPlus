@@ -4,7 +4,7 @@ import { ChevronDown, ChevronRight, Eye, EyeOff } from "lucide-react";
 import { t } from "./i18n";
 
 type Snippet = { role: "user" | "assistant"; text: string; truncated: boolean };
-type Preview = { active: boolean; snippets: Snippet[] };
+type Preview = { active: boolean; remainingMs: number; snippets: Snippet[] };
 
 export function ContextSnippets({ agent, session, requestId }: { agent: string; session: string; requestId: string }) {
   const [status, setStatus] = useState<Preview>();
@@ -28,13 +28,16 @@ export function ContextSnippets({ agent, session, requestId }: { agent: string; 
         setStatus(result);
         setShown(expanded && result.active ? { id: requestId, snippets: result.snippets } : undefined);
         setUnavailable(false);
-        if (result.active) timer = window.setTimeout(() => void read(), 2500);
-        else setReveal(undefined);
+        if (result.active) {
+          timer = window.setTimeout(() => void read(), result.remainingMs + 100);
+        } else if (!result.active) {
+          setReveal(undefined);
+        }
       } catch {
         if (done) return;
         setShown(undefined);
         setStatus(undefined);
-        setUnavailable(true);
+        if (expanded) setUnavailable(true);
       }
     };
     void read();
@@ -70,7 +73,7 @@ export function ContextSnippets({ agent, session, requestId }: { agent: string; 
       {status?.active && <button className="hub-routing-more" type="button" disabled={busy} onClick={() => void change("stop")}><EyeOff />{t("停止并清除")}</button>}
     </div>
     {confirm && !status?.active && <div className="route-snippet-consent">
-      <small>{t("仅暂存本会话新请求里的用户和助手文本，每条请求最多 8 段。最多保留 10 条请求、10 分钟，不写入日志。片段可能包含敏感信息。")}</small>
+      <small>{t("仅暂存本会话新请求里的用户和助手文本，每条请求最多 8 段。最多保留 10 条请求、10 分钟，不写入日志。含常见凭据标记的段落会被遮蔽，其他文本仍可能包含敏感信息。")}</small>
       <button className="hub-routing-more" type="button" disabled={busy} onClick={() => void change("enable")}><Eye />{t("开启片段暂存")}</button>
     </div>}
     {unavailable && <small>{t("本地网关的片段预览当前不可用")}</small>}

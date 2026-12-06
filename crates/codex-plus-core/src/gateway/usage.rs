@@ -159,12 +159,14 @@ impl UsageStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut file = self.load()?;
         if let Some(hour) = hour {
-            file.hourly
+            let counts = file.hourly
                 .entry(day.to_string())
                 .or_default()
                 .entry(hour)
-                .or_default()
-                .add(&row.counts);
+                .or_default();
+            // Hour buckets have no supplier identity, including buckets saved by older builds.
+            counts.workbuddy_credits = None;
+            counts.add(&UsageCounts { workbuddy_credits: None, ..row.counts });
             while file.hourly.len() > 2 {
                 file.hourly.pop_first();
             }
@@ -215,7 +217,10 @@ impl UsageStore {
                     .get(today)
                     .into_iter()
                     .flatten()
-                    .map(|(&hour, &counts)| UsageHour { hour, counts })
+                    .map(|(&hour, &counts)| UsageHour {
+                        hour,
+                        counts: UsageCounts { workbuddy_credits: None, ..counts },
+                    })
                     .collect(),
             );
         }
@@ -906,6 +911,33 @@ mod tests {
         assert_eq!(shift_day("2026-10-01", -1), "2026-09-30");
         assert_eq!(shift_day("2026-12-31", 1), "2027-01-01");
         assert_eq!(local_day(0).len(), 10);
+    }
+
+    #[test]
+    fn hourly_usage_excludes_current_and_legacy_cross_provider_credits() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        let day = "2026-11-01";
+        let mut file = UsageFile::default();
+        file.hourly.entry(day.to_string()).or_default().insert(
+            9,
+            UsageCounts { calls: 1, workbuddy_credits: Some(123.0), ..UsageCounts::default() },
+        );
+        store.save(&file).unwrap();
+        for (provider, credits) in [("relay-a", 0.0), ("relay-b", 1.25)] {
+            let mut request = entry(Some("codex"), provider, 10, 3, 0);
+            request.usage.as_mut().unwrap().workbuddy_credits = Some(credits);
+            record_entry_in(&store, &request).unwrap();
+        }
+        let current_day = local_day(1_790_000_000_000);
+        let gateway = GatewaySettings::default();
+        for date in [day, &current_day] {
+            let summary = store.summary(date, Some(1), &gateway).unwrap();
+            assert!(summary.hours.unwrap().iter().all(|hour| hour.counts.workbuddy_credits.is_none()));
+        }
+        let summary = store.summary(&current_day, Some(1), &gateway).unwrap();
+        assert_eq!(summary.hours.unwrap().iter().map(|hour| hour.counts.input_tokens).sum::<u64>(), 20);
+        assert!(summary.by_provider.iter().any(|row| row.key == "relay-b" && row.counts.workbuddy_credits == Some(1.25)));
     }
 
     #[test]
