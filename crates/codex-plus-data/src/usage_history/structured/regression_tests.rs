@@ -405,6 +405,8 @@ fn local_skipping_unterminated_line_releases_buffer_and_resumes_tokens() {
     let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
     let mut state = FileState::default();
     let mut budget = index_budget::Budget::new(std::iter::empty());
+    budget.read_left = (MAX_LINE + 4096) as u64;
+    budget.source_left = budget.read_left;
     assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
     assert!(state.skipping);
     assert!(state.reader.is_none());
@@ -3589,10 +3591,15 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         "unidentified",
         "pending",
         "pending-after-record",
+        "same-pending",
+        "same-unreadable",
         "identity-conflict",
         "inherited",
     ];
-    for (kind, persistent) in cases.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+    for (kind, persistent) in cases
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+    {
         let mut fixture = Fixture::new();
         fixture.index.use_token_snapshot = persistent;
         let mut context = fixture.context(500, "model-a");
@@ -3627,6 +3634,8 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             "unidentified" => "\0\0\n".into(),
             "pending" => "{".into(),
             "pending-after-record" => format!("{}\n{{", header(OTHER)),
+            "same-pending" => format!("{}\n{{", header(SESSION)),
+            "same-unreadable" => "not a zstd stream".into(),
             "identity-conflict" => format!("{}\n{}\n\0\0\n", header(OTHER), header(SESSION)),
             "inherited" => format!(
                 "{}\n{}\n\0\0\n",
@@ -3636,7 +3645,12 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             ),
             _ => unreachable!(),
         };
-        fs::write(fixture.home.join("sessions/rollout-damaged.jsonl"), damaged).unwrap();
+        let name = if kind == "same-unreadable" {
+            format!("rollout-damaged-{SESSION}.jsonl.zst")
+        } else {
+            "rollout-damaged.jsonl".into()
+        };
+        fs::write(fixture.home.join("sessions").join(name), damaged).unwrap();
         for restart in [false, true] {
             if restart {
                 reopen_index(&mut fixture);
@@ -3653,11 +3667,16 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             );
             assert_eq!(snapshot.events.len(), 1, "{kind}");
             assert_eq!(snapshot.events[0].delta, event.delta, "{kind}");
+            assert_eq!(snapshot.events[0].last, event.last, "{kind}");
+            assert_eq!(snapshot.events[0].total, event.total, "{kind}");
             assert_eq!(snapshot.events[0].id, event.id, "{kind}");
-            if matches!(kind, "complete" | "pending") {
+            if matches!(
+                kind,
+                "complete" | "pending" | "unrelated" | "unidentified" | "pending-after-record"
+            ) {
                 assert_eq!(
                     snapshot.events[0].provider, "supplier-a",
-                    "restart={restart}"
+                    "{kind}, persistent={persistent}, restart={restart}"
                 );
             } else {
                 assert!(

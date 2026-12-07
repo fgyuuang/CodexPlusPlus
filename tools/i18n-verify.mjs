@@ -24,7 +24,6 @@ const SRC_FILES = [
   "src/AgentCollaborationPage.tsx",
   "src/agent-cache.tsx",
   "src/components/ProviderPresetSelector.tsx",
-  "src/ClaudeProviderPage.tsx",
   "src/vlm-test-translation.ts",
 ];
 

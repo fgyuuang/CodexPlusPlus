@@ -1,10 +1,12 @@
 // 拓展页（用户脚本、脚本市场、内置拓展）与启动急救页。
 import { invoke } from "@tauri-apps/api/core";
-import { Blocks, Check, Download, Loader2, Palette, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload } from "lucide-react";
+import { Blocks, Check, Download, Loader2, Palette, PowerOff, RefreshCw, RotateCcw, Settings, Sparkles, Trash2, AppWindow, Upload, Wand2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isGitHubRepositoryHomepage } from "./github-repository";
+import { appConfirm } from "./app-dialog";
 import { DshPluginsPanel } from "./DshPluginsPanel";
-import { CommunityExtensionsPanel, type CommunitySort } from "./CommunityExtensionsPanel";
+import { CommunityExtensionsPanel, request as communityRequest, type CommunitySort } from "./CommunityExtensionsPanel";
+import { ExtensionRemixDialog, type RemixResult } from "./ExtensionEcosystem";
 import { ExtensionCard, githubAvatar } from "./ExtensionCard";
 import { CuratedPackagesSection } from "./CuratedPackages";
 import { ExtensionPublishDialog } from "./ExtensionPublishDialog";
@@ -69,6 +71,7 @@ export function EnhanceScreen({
     .filter((item) => RESTART_HINT.test(t(item.description))), [standaloneCards]);
   const restartOriginal = useRef(new Map<string, unknown>());
   const [restartBusy, setRestartBusy] = useState(false);
+  const [restoringSkin, setRestoringSkin] = useState(false);
   const onFormChange = (next: BackendSettings) => {
     for (const item of restartItems) {
       const before = builtinSettingValue(form, item.key);
@@ -104,7 +107,12 @@ export function EnhanceScreen({
   const themeName = form.codexAppDreamSkinThemeConfig?.name?.trim() || t("未记录");
   return (
     <div className="settings-page enhance-page sectioned-page cx-enhance-page">
-      <div className="cx-enhance-bar" id="enhance-page-controls">
+      <div
+        className="cx-enhance-bar"
+        hidden={autoSave.state === "idle"}
+        id="enhance-page-controls"
+        style={autoSave.state === "idle" ? { display: "none" } : undefined}
+      >
         <span className="cx-toolbar-spacer" />
         <span className="enhance-save-actions cx-enhance-save">
           <AutoSaveStatus state={autoSave} />
@@ -113,7 +121,7 @@ export function EnhanceScreen({
       <div className="sectioned-body cx-enhance-body">
       {restartLabels.length ? (
         <CxBanner
-          detail={restartLabels.join("、")}
+          detail={restartLabels.join(t("、"))}
           icon={<RotateCcw />}
           title={tf("{0} 项改动重启 Codex 后生效", [restartLabels.length])}
           tone="warn"
@@ -200,9 +208,24 @@ export function EnhanceScreen({
             icon={<CxStatusIcon tone="warn"><RotateCcw /></CxStatusIcon>}
             title={t("恢复默认皮肤")}
           >
-            <button className="cx-secondary" onClick={() => { setSkinDismissed(false); void actions.restoreDreamSkin(); }} type="button">
-              <RotateCcw />
-              {t("恢复默认皮肤")}
+            <button
+              className="cx-secondary"
+              disabled={restoringSkin}
+              onClick={() => void (async () => {
+                if (restoringSkin) return;
+                if (!(await appConfirm(t("确定恢复默认皮肤？会关闭当前皮肤并清掉当前窗口的皮肤样式，主题库不受影响。"), { title: t("恢复默认皮肤"), confirmText: t("恢复默认皮肤") }))) return;
+                setRestoringSkin(true);
+                setSkinDismissed(false);
+                try {
+                  await actions.restoreDreamSkin();
+                } finally {
+                  setRestoringSkin(false);
+                }
+              })()}
+              type="button"
+            >
+              {restoringSkin ? <Loader2 className="cx-dash-spin" /> : <RotateCcw />}
+              {restoringSkin ? t("恢复中…") : t("恢复默认皮肤")}
             </button>
           </CxRow>
         </CxCard>
@@ -364,8 +387,30 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
       overrideConflicts={overrideConflictsFor(script.key)}
     />
   );
+  const [installingMarketIds, setInstallingMarketIds] = useState<Record<string, boolean>>({});
+  const installMarketScript = async (id: string) => {
+    if (installingMarketIds[id]) return;
+    setInstallingMarketIds((old) => ({ ...old, [id]: true }));
+    try {
+      await actions.installMarketScript(id);
+    } finally {
+      setInstallingMarketIds((old) => {
+        if (!old[id]) return old;
+        const next = { ...old };
+        delete next[id];
+        return next;
+      });
+    }
+  };
   const marketRow = (script: ScriptMarketItem) => (
-    <MarketScriptCard actions={actions} installedKey={installedKeyByMarketId.get(script.id)} key={script.id} script={script} />
+    <MarketScriptCard
+      actions={actions}
+      installedKey={installedKeyByMarketId.get(script.id)}
+      installing={Boolean(installingMarketIds[script.id])}
+      key={script.id}
+      onInstall={() => void installMarketScript(script.id)}
+      script={script}
+    />
   );
   const switchLabel = codexHost ? t("启用本地拓展") : t("启用 Claude 拓展");
   const panes = [
@@ -452,8 +497,10 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
         // 「已安装」下面接着是 Codex++ 拓展目录里适配 Claude 的拓展包（见下面的 local 分支）。
         <ClaudePageExtensions
           delivery={claudeEnhance?.delivery ?? null}
+          onClearSearch={() => setSearch("")}
           onPageStatus={setClaudeStatus}
           packageCount={scripts.length}
+          visiblePackageCount={localScripts.length}
           notify={(title, message, status) => void actions.showMessage(title, message, status === "ok" ? "ok" : "failed")}
           onOpenUrl={(url) => void actions.openExternalUrl(url)}
           onPaneChange={setClaudePane}
@@ -471,6 +518,7 @@ export function UserScriptsScreen({ host, onHostChange, settings, market, onOpen
           onOpenUrl={(url) => void actions.openExternalUrl(url)}
           packages={marketPackages}
           search={search}
+          sort={marketSort}
         >
           {sortedMarketScripts.filter((script) => !script.installed).map(marketRow)}
         </CuratedPackagesSection>
@@ -529,12 +577,16 @@ function MarketScriptCard({
   script,
   actions,
   installedKey,
+  installing = false,
+  onInstall,
 }: {
   script: ScriptMarketItem;
   actions: Actions;
   /// 已安装市场脚本在本地清单里的 key（`user:market-*.js`）。后端按 id 生成文件名，
   /// 前端不重算，直接取自 user_scripts 清单；为空表示未安装或不可删除。
   installedKey?: string;
+  installing?: boolean;
+  onInstall?: () => void;
 }) {
   // 「未安装」是默认状态：满屏同一个徽标只是噪音，只给已安装 / 可更新打标。
   const status = script.updateAvailable ? t("可更新") : script.installed ? tf("已安装 {0}", [script.installedVersion]) : null;
@@ -547,6 +599,7 @@ function MarketScriptCard({
   const meta = [script.author || t("未知作者"), `v${script.version}`, updatedText].filter(Boolean).join(" · ");
   // 已安装且是最新版时不再给按钮（重新安装收进菜单），未安装 / 可更新时右侧一个按钮。
   const showInstall = !script.installed || script.updateAvailable;
+  const triggerInstall = onInstall ?? (() => void actions.installMarketScript(script.id));
   return (
     <ExtensionCard
       description={script.description}
@@ -555,12 +608,12 @@ function MarketScriptCard({
       menu={
         <>
           {script.installed && !script.updateAvailable ? (
-            <MenuItem onClick={() => void actions.installMarketScript(script.id)}>
-              <span className="ext-row-menu-item"><Download size={14} />{t("重新安装")}</span>
+            <MenuItem disabled={installing} onClick={triggerInstall}>
+              <span className="ext-row-menu-item">{installing ? <Loader2 className="animate-spin" size={14} /> : <Download size={14} />}{installing ? t("安装中…") : t("重新安装")}</span>
             </MenuItem>
           ) : null}
           {installedKey ? (
-            <MenuItem danger onClick={() => void actions.deleteUserScript(installedKey)}>
+            <MenuItem danger disabled={installing} onClick={() => void actions.deleteUserScript(installedKey)}>
               <span className="ext-row-menu-item"><Trash2 size={14} />{t("卸载")}</span>
             </MenuItem>
           ) : null}
@@ -571,9 +624,9 @@ function MarketScriptCard({
       onOpenUrl={(url) => void actions.openExternalUrl(url)}
       primary={
         showInstall ? (
-          <button className="cx-secondary" onClick={() => void actions.installMarketScript(script.id)} type="button">
-            <Download />
-            {script.updateAvailable ? t("更新") : t("安装")}
+          <button className="cx-secondary" disabled={installing} onClick={triggerInstall} type="button">
+            {installing ? <Loader2 className="animate-spin" /> : <Download />}
+            {installing ? (script.updateAvailable ? t("更新中…") : t("安装中…")) : script.updateAvailable ? t("更新") : t("安装")}
           </button>
         ) : null
       }
@@ -837,6 +890,7 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
   // 用户自己的拓展包可以一键发布到 GitHub（单文件脚本、内置拓展没有这个入口）。
   const canPublish = codexHost && isPackage && script.source === "user" && !!script.package?.id;
   const [publishOpen, setPublishOpen] = useState(false);
+  const [remixOpen, setRemixOpen] = useState(false);
   const displayName = localizedPackageText(script.package?.locales, "title", script.name);
   const displayDescription = localizedPackageText(script.package?.locales, "description", script.package?.description ?? "");
   // 拓展声明的能力，排成一行小标签；警示类（资源超限、顶替管理器页面被别的拓展抢先）用警告色。
@@ -946,9 +1000,14 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
             </MenuItem>
           ) : null}
           {canPublish ? (
-            <MenuItem onClick={() => setPublishOpen(true)}>
-              <span className="user-script-menu-item"><Upload className="h-4 w-4" />{t("发布到 GitHub")}</span>
-            </MenuItem>
+            <>
+              <MenuItem onClick={() => setRemixOpen(true)}>
+                <span className="user-script-menu-item"><Wand2 className="h-4 w-4" />{t("用 AI 改造（Remix）")}</span>
+              </MenuItem>
+              <MenuItem onClick={() => setPublishOpen(true)}>
+                <span className="user-script-menu-item"><Upload className="h-4 w-4" />{t("发布到 GitHub")}</span>
+              </MenuItem>
+            </>
           ) : null}
           {canDelete ? (
             <MenuItem danger onClick={() => void actions.deleteUserScript(script.key)}>
@@ -960,6 +1019,15 @@ function ScriptRow({ host, script, globalEnabled, pageStatus, actions, managerPa
     </CxRow>
     {publishOpen && script.package?.id ? (
       <ExtensionPublishDialog id={script.package.id} onClose={() => setPublishOpen(false)} onOpenUrl={(url) => void actions.openExternalUrl(url)} />
+    ) : null}
+    {remixOpen && script.package?.id ? (
+      <ExtensionRemixDialog
+        onClose={() => setRemixOpen(false)}
+        onCreated={async () => { await actions.reloadUserScripts(); }}
+        onRun={(idea) => communityRequest<RemixResult>("remixLocal", { id: script.package!.id, idea })}
+        targetLabel={script.package.id}
+        targetName={displayName}
+      />
     ) : null}
     {panelOpen && managerPage ? (
       <div className="cx-row-expand"><ExtensionManagerPanel

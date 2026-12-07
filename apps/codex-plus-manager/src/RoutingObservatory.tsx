@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { ArrowUpRight, ChevronLeft, ChevronRight, Grid2X2, List, MessageSquare, Pin, Radio, Search } from "lucide-react";
 import { agentVisible, singleAgent } from "./agent-focus-model";
 import { useAgentFocus } from "./agent-focus-store";
+import { AppSelect } from "./AppSelect";
 import { CxEmpty, CxSection } from "./cx-layout";
 import { agentName, formatTokens, maskAccountName, usageProviderLabel, type GatewayPayload } from "./gateway-model";
 import { t, tf } from "./i18n";
@@ -79,6 +80,13 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
     return reading ? [{ group, newest, reading: requestContext(reading) }] : [];
   }).slice(0, 6).sort((a, b) => a.group.key.localeCompare(b.group.key)) : [];
   const filtered = needle || status !== "all" || period !== "recent" || purpose !== "all";
+  const clearFilters = () => {
+    setQuery("");
+    setStatus("all");
+    setPeriod("recent");
+    setPurpose("all");
+    resetList();
+  };
 
   return <CxSection className="route-observatory" title={t("实时路由")} aside={<div className="route-observatory-jumps">
     {entry && <button type="button" className="hub-routing-more" onClick={() => contextRef.current?.scrollIntoView({ block: "start" })}>
@@ -93,7 +101,7 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
           <small title={tf("最近记录中有 {0} 条请求", [timeline.length])}>{agentName(flowAgent(entry))} · {tf("本会话 {0} 条请求", [timeline.length])}</small>
         </div>
         <div className="route-observatory-controls">
-          <button type="button" aria-pressed={!pinned} title={t(pinned ? "跟随最新请求" : "锁定此请求")} onClick={() => pinned ? setChosen(undefined) : pick(entry)}>
+          <button type="button" aria-pressed={pinned} title={t(pinned ? "跟随最新请求" : "锁定此请求")} onClick={() => pinned ? setChosen(undefined) : pick(entry)}>
             {pinned ? <Pin /> : <Radio />}{t(pinned ? "已锁定" : "跟随最新")}
           </button>
           <div className="mg-segmented" role="group" aria-label={t("会话内请求")}>
@@ -142,21 +150,31 @@ export function RecentRouteFeed({ payload }: { payload: GatewayPayload | null })
           {t(value === "all" ? "全部" : statusLabel[value])}
         </button>)}
       </div>
+      <AppSelect
+        label={t("请求时间范围")}
+        onChange={(next) => { setPeriod(next as keyof typeof periodLabel); resetList(); }}
+        options={(Object.keys(periodLabel) as (keyof typeof periodLabel)[]).map((value) => ({ value, label: t(periodLabel[value]) }))}
+        size="sm"
+        value={period}
+      />
+      <AppSelect
+        label={t("请求用途")}
+        onChange={(next) => { setPurpose(next as keyof typeof purposeLabel); resetList(); }}
+        options={(Object.keys(purposeLabel) as (keyof typeof purposeLabel)[]).map((value) => ({ value, label: t(purposeLabel[value]) }))}
+        size="sm"
+        value={purpose}
+      />
       <button type="button" className="hub-routing-more" onClick={() => openRequestLog({ agent: singleAgent(scope) ?? undefined, range: "all" })}>
         {t("查看请求日志")} <ArrowUpRight aria-hidden="true" />
       </button>
     </div>
-    <div className="route-history-filters">
-      <div className="mg-segmented" role="group" aria-label={t("请求时间范围")}>
-        {(Object.keys(periodLabel) as (keyof typeof periodLabel)[]).map(value => <button type="button" key={value} aria-pressed={period === value}
-          data-active={period === value} onClick={() => { setPeriod(value); resetList(); }}>{t(periodLabel[value])}</button>)}
-      </div>
-      <div className="mg-segmented" role="group" aria-label={t("请求用途")}>
-        {(Object.keys(purposeLabel) as (keyof typeof purposeLabel)[]).map(value => <button type="button" key={value} aria-pressed={purpose === value}
-          data-active={purpose === value} onClick={() => { setPurpose(value); resetList(); }}>{t(purposeLabel[value])}</button>)}
-      </div>
-    </div>
-    {!loaded || !entry || !active ? <CxEmpty title={t(!loaded ? "读取中…" : filtered ? "没有匹配的路由请求" : "暂无网关路由记录")} /> : (
+    {!loaded || !entry || !active ? (
+      <CxEmpty title={t(failed ? "读取失败" : !loaded ? "读取中…" : filtered ? "没有匹配的路由请求" : "暂无网关路由记录")}>
+        {loaded && !failed && filtered ? (
+          <button className="cx-secondary" onClick={clearFilters} type="button">{t("清空筛选")}</button>
+        ) : null}
+      </CxEmpty>
+    ) : (
         <div className="route-observatory-sidebar">
           <div className="route-observatory-list" role="group" aria-label={t(view === "sessions" ? "会话" : "请求")}>
             {view === "sessions" ? matching.slice(0, visible).map(({ group, shows }) => {

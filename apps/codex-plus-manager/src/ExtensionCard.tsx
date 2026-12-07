@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import { CxBadge, CxRow } from "./cx-layout";
 import { Menu, MenuItem } from "./ManagementPages";
@@ -9,6 +9,7 @@ export type ExtensionCardStatus = { text: string; title?: string; highlight?: bo
 /** 拓展头像：图标或作者头像，读不到时退回名字首字。 */
 function ExtensionIcon({ src, name }: { src?: string; name: string }) {
   const [failed, setFailed] = useState(false);
+  useEffect(() => { setFailed(false); }, [src]);
   // 社区列表一次会有几十个 GitHub 头像：懒加载、异步解码，不带 Referer。
   if (src && !failed) return <img alt="" className="ext-row-avatar" decoding="async" loading="lazy" onError={() => setFailed(true)} referrerPolicy="no-referrer" src={src} />;
   return <span aria-hidden className="ext-row-letter">{(name.trim()[0] ?? "?").toUpperCase()}</span>;
@@ -21,6 +22,8 @@ function ExtensionIcon({ src, name }: { src?: string; name: string }) {
  */
 export function ExtensionCard({
   icon,
+  preview,
+  onPreview,
   name,
   badges,
   meta,
@@ -34,6 +37,9 @@ export function ExtensionCard({
   onOpenUrl,
 }: {
   icon?: string;
+  /** 可选封面预览图，点击触发 onPreview 看高清大图。 */
+  preview?: string;
+  onPreview?: () => void;
   name: string;
   badges?: ReactNode;
   /** 作者 · 版本 · 更新时间等事实，一行文字；放在说明的悬停里，说明为空时直接显示。 */
@@ -50,6 +56,8 @@ export function ExtensionCard({
   dimmed?: boolean;
   onOpenUrl: (url: string) => void;
 }) {
+  const [previewFailed, setPreviewFailed] = useState(false);
+  useEffect(() => { setPreviewFailed(false); }, [preview]);
   const tagText = tags.map((tag) => `#${tag}`).join(" ");
   const hover = [description, meta, tagText].filter(Boolean).join("\n");
   return (
@@ -66,6 +74,17 @@ export function ExtensionCard({
       muted={dimmed}
       title={name}
     >
+      {preview && !previewFailed ? (
+        <button
+          aria-label={tf("查看 {0} 预览图", [name])}
+          className="ext-row-preview-btn"
+          onClick={onPreview}
+          title={t("点击查看大图预览")}
+          type="button"
+        >
+          <img alt="" className="ext-row-preview-thumb" decoding="async" loading="lazy" onError={() => setPreviewFailed(true)} referrerPolicy="no-referrer" src={preview} />
+        </button>
+      ) : null}
       {primary}
       {link || menu ? (
         <Menu label={tf("{0} 的更多操作", [name])}>

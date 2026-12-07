@@ -4,13 +4,15 @@ use crate::usage_history::{
     structured::{
         FileState, Snapshot,
         index_budget::{Budget, Meter, Usage},
+        observed_file_identity,
     },
 };
 use anyhow::Result;
 use chrono::NaiveDate;
 use std::{
-    collections::{BTreeMap, HashSet},
-    fs,
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsString,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -74,17 +76,19 @@ impl Cursor {
 
 pub(in super::super) struct Runtime {
     store: Store,
+    source_roots: [PathBuf; 2],
     active: Option<Cursor>,
     projected: BTreeMap<PathBuf, i64>,
     cutoff: Option<NaiveDate>,
 }
 
 impl Runtime {
-    pub(in super::super) fn open(storage: &Path) -> Result<Self> {
+    pub(in super::super) fn open(home: &Path, storage: &Path) -> Result<Self> {
         fs::create_dir_all(storage)?;
         let store = Store::open(&storage.join(TOKEN_SNAPSHOT_DB))?;
         Ok(Self {
             store,
+            source_roots: [home.join("sessions"), home.join("archived_sessions")],
             active: None,
             projected: BTreeMap::new(),
             cutoff: None,
@@ -97,13 +101,14 @@ impl Runtime {
         cutoff: NaiveDate,
         files: &mut BTreeMap<PathBuf, FileState>,
         snapshot: &mut Snapshot,
-    ) -> Result<usize> {
+    ) -> Result<HashSet<String>> {
         if self.cutoff != Some(cutoff) {
             files.clear();
             self.projected.clear();
             self.cutoff = Some(cutoff);
         }
         let existing: HashSet<_> = paths.iter().cloned().collect();
+        let mut missing_sources = None;
         files.retain(|path, _| existing.contains(path));
         self.projected.retain(|path, _| existing.contains(path));
         if let Some(active) = &self.active {
@@ -117,7 +122,7 @@ impl Runtime {
         let mut scan_budget = Budget::new(std::iter::empty()).token_only();
         let mut projection_budget = Budget::new(std::iter::empty());
         let mut previous = std::mem::take(files);
-        let mut pending_first_lines = 0;
+        let mut incomplete_sessions = HashSet::new();
         for path in paths {
             snapshot.files += 1;
             snapshot.compressed += usize::from(path.extension().is_some_and(|ext| ext == "zst"));
@@ -130,6 +135,52 @@ impl Runtime {
             } else {
                 Cursor::restore(&self.store, path.clone())?
             };
+            if cursor.revision.is_none() {
+                if missing_sources.is_none() {
+                    let mut by_name = HashMap::<OsString, Vec<PathBuf>>::new();
+                    for old in self.store.source_paths()? {
+                        if !existing.contains(&old)
+                            && self.source_roots.iter().any(|root| old.starts_with(root))
+                            && let Some(name) = old.file_name()
+                        {
+                            by_name.entry(name.to_owned()).or_default().push(old);
+                        }
+                    }
+                    missing_sources = Some(by_name);
+                }
+                // 仅接续同名、原路径已消失且文件身份、长度和写入时间不变的搬移。
+                if let Some(candidates) = missing_sources
+                    .as_ref()
+                    .and_then(|sources| path.file_name().and_then(|name| sources.get(name)))
+                    && let Ok(metadata) = fs::symlink_metadata(&path)
+                    && metadata.is_file()
+                    && let Ok(modified) = metadata.modified()
+                    && let Ok(Some(identity)) = observed_file_identity(&path, &metadata)
+                {
+                    let stamp = Some((metadata.len(), Some(modified), Some(identity)));
+                    for old in candidates {
+                        if !matches!(
+                            fs::symlink_metadata(old),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound
+                        ) {
+                            continue;
+                        }
+                        let saved = Cursor::restore(&self.store, old.clone())?;
+                        if let Some(expected_revision) = saved.revision
+                            && saved.state.stamp == stamp
+                        {
+                            let revision =
+                                self.store.relocate_source(old, &path, expected_revision)?;
+                            cursor = Cursor {
+                                path: path.clone(),
+                                revision: Some(revision),
+                                ..saved
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
             cursor.state.bytes_read = 0;
             // 持久原始观察不随旧读取器的展示日期滚动淘汰。
             let read = cursor
@@ -142,26 +193,17 @@ impl Runtime {
                 Err(_) => {
                     // 原文件不可读时不发布这个来源的旧版本；已提交的断点留待重试。
                     snapshot.errors += 1;
+                    cursor.state.mark_incomplete_scope(&path, &mut incomplete_sessions);
                     self.projected.remove(&path);
                     continue;
                 }
             };
             cursor.commit(&mut self.store)?;
-            let waiting_for_first_line = cursor.state.waiting_for_first_line;
             let revision = cursor.revision.filter(|_| {
                 cursor.committed.is_some_and(|(_, generation, _, _)| {
                     generation == cursor.state.source_generation
                 })
             });
-            if cursor.state.reader.is_some() {
-                Meter::new(&cursor.state).refresh(
-                    &mut cursor.state,
-                    crate::usage_history::structured::index_budget::CURSOR_BYTES,
-                );
-                scan_budget.replace(Usage::default(), Usage::of(&cursor.state));
-                self.active = Some(cursor);
-            }
-
             // 首个接入阶段复用旧读取器的归并器及其内存预算。
             // 持久读取与归并预算独立，所以长来源仍能继续提交后续观察。
             let key = path.as_os_str().as_encoded_bytes();
@@ -195,11 +237,21 @@ impl Runtime {
                 snapshot.indexed += 1;
             } else {
                 snapshot.errors += 1;
-                pending_first_lines += usize::from(waiting_for_first_line && included);
+            }
+            if !complete || !included || cursor.state.issues != 0 {
+                cursor.state.mark_incomplete_scope(&path, &mut incomplete_sessions);
+            }
+            if cursor.state.reader.is_some() {
+                Meter::new(&cursor.state).refresh(
+                    &mut cursor.state,
+                    crate::usage_history::structured::index_budget::CURSOR_BYTES,
+                );
+                scan_budget.replace(Usage::default(), Usage::of(&cursor.state));
+                self.active = Some(cursor);
             }
         }
         // 本模式不采集工具元数据，活动查询由旧读取器处理。
         snapshot.activity_truncated = true;
-        Ok(pending_first_lines)
+        Ok(incomplete_sessions)
     }
 }

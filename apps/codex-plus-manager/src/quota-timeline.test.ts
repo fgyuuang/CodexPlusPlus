@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { quotaCalendarRange, quotaCalendarSlots, quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaRange, quotaSegments, quotaShortWindowBand, quotaTimeScale, quotaTrend } from "./quota-timeline.ts";
-
 test("calendar keeps observed intervals visible when a rolling reset has no proven full start", () => {
   const hour = 3_600_000;
   const first = { windowMinutes: 300, usedPercent: 20, observedAtMs: 10 * hour, resetsAtMs: 14 * hour };

@@ -46,6 +46,10 @@ pub struct CuratedEntry {
     pub homepage: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<String>,
     #[serde(default)]
     pub updated_at: String,
     pub repo: String,
@@ -121,11 +125,10 @@ pub fn curated_entry(
             .unwrap_or_default(),
         author: text(manifest, "author").unwrap_or_else(|| owner.to_string()),
         tags,
-        homepage: text(manifest, "homepage")
-            .unwrap_or_else(|| format!("https://github.com/{repo}")),
-        icon: community
-            .map(|entry| entry.icon.clone())
-            .unwrap_or_default(),
+        homepage: text(manifest, "homepage").unwrap_or_else(|| format!("https://github.com/{repo}")),
+        icon: community.map(|entry| entry.icon.clone()).unwrap_or_default(),
+        preview: community.map(|entry| entry.preview.clone()).unwrap_or_default(),
+        screenshots: community.map(|entry| entry.screenshots.clone()).unwrap_or_default(),
         updated_at: today.to_string(),
         tag: text(meta, "tag"),
         official: official && can_be_official(&repo),

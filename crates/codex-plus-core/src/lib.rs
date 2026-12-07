@@ -35,6 +35,7 @@ pub mod codex_home;
 pub mod codex_local_storage;
 pub mod codex_sqlite;
 pub mod computer_use;
+pub mod extension_install_link;
 pub mod computer_use_approval;
 pub mod computer_use_js;
 pub mod computer_use_proxy;
