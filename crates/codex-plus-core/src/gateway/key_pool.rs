@@ -769,7 +769,6 @@ pub fn record_failure_with_policy(
     entry.last_failure_at_ms = Some(now_unix_ms());
     match class {
         FailureClass::RateLimited { retry_after } => {
-            entry.quota_cooldown_started_at = None;
             let model = model_key(upstream_model);
             if model.is_empty() {
                 entry.quota_cooldown_started_at = None;
