@@ -222,17 +222,47 @@ pub fn mentions_unverifiable_encrypted_content(text: &str) -> bool {
         || phrase_followed_by(&text, &["could not decrypt", "could not verify"], SUBJECT)
 }
 
-/// 目标明确表示它读不了别家签发的压缩检查点。
-///
-/// WorkBuddy 在收到 OpenAI/Codex 原生 `compaction.encrypted_content` 时会返回
-/// `foreign_compaction_checkpoint`，错误正文还包含稳定的英文说明。这里只认这个
-/// 明确契约，避免把普通请求错误误判成可转换为文字交接的压缩状态。
+/// 目标供应商明确表示读不了或无法转换别家签发的压缩检查点（#3533）。
+/// 要求同时点名压缩检查点、明确拒收动作以及外来/转换语义，避免普通 4xx 误触发。
 pub fn mentions_foreign_compaction_checkpoint(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    text.contains("foreign_compaction_checkpoint")
-        || text.contains("opaque compaction checkpoint")
-            && text.contains("cannot read")
-            && text.contains("earlier context has not been discarded")
+    if text.contains("foreign_compaction_checkpoint") {
+        return true;
+    }
+    let subject = text.contains("compaction") || text.contains("checkpoint");
+    let foreign = ["foreign", "opaque", "provider-specific", "encrypted"]
+        .iter()
+        .any(|needle| text.contains(needle));
+    let rejection = [
+        "cannot read",
+        "can't read",
+        "cannot be read",
+        "could not be read",
+        "unable to read",
+        "cannot convert",
+        "can't convert",
+        "cannot be converted",
+        "could not be converted",
+        "unable to convert",
+        "unsupported",
+        "not supported",
+        "cannot decrypt",
+        "can't decrypt",
+        "cannot be decrypted",
+        "could not be decrypted",
+        "unable to decrypt",
+        "cannot verify",
+        "can't verify",
+        "cannot be verified",
+        "could not be verified",
+        "unable to verify",
+        "unreadable",
+        "incompatible",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    let conversion = text.contains("convert") || text.contains("summary");
+    subject && rejection && (foreign || conversion)
 }
 
 pub fn is_foreign_compaction_rejection(status: u16, body: &[u8]) -> bool {
@@ -543,6 +573,14 @@ mod tests {
         assert!(!is_foreign_compaction_rejection(
             400,
             br#"{"error":{"message":"ordinary invalid request"}}"#
+        ));
+        assert!(!is_foreign_compaction_rejection(
+            400,
+            br#"{"error":{"type":"invalid_request_error","message":"The compaction summary is too long."}}"#
+        ));
+        assert!(is_foreign_compaction_rejection(
+            422,
+            br#"{"error":{"message":"The opaque compaction checkpoint could not be decrypted."}}"#
         ));
         assert!(!is_foreign_compaction_stream_failure(
             Some("invalid_request_error"),

@@ -4695,82 +4695,6 @@ async fn open_vendor_responses_request(
         if let Some(candidate) = local_candidate {
             logical_body = candidate.body;
         }
-        // 拒收重试会从头重建请求；先复用已生成的文字交接，避免重发时又把
-        // 原密文送回同一个目标。后续新请求也走这里，不再重复调用摘要模型。
-        if let Some((thread_id, digest, summary)) =
-            cached_foreign_compaction_handoff(&logical_body, session_headers)
-        {
-            let replaced = crate::foreign_compaction_handoff::replace_foreign_compactions(
-                &mut logical_body,
-                &summary,
-            );
-            if replaced > 0 {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "protocol_proxy.foreign_compaction_handoff",
-                    json!({
-                        "relayId": relay.id,
-                        "relayName": relay.name,
-                        "threadId": thread_id,
-                        "checkpointDigest": digest,
-                        "replaced": replaced,
-                        "cacheHit": true,
-                        "stage": "request_rebuild"
-                    }),
-                );
-            }
-        }
-        // 目标协议读不了原生压缩状态时，先用本机可见历史生成文字交接；成功就不需要
-        // 再降级成“上下文已丢失”的占位说明。摘要按线程 + 检查点缓存，后续轮次直接复用。
-        if relay.requires_protocol_proxy_conversion()
-            && crate::foreign_compaction_handoff::has_foreign_compaction(&logical_body)
-            && !foreign_compaction_handoff_retried
-        {
-            match prepare_foreign_compaction_handoff(
-                &relay,
-                &mut logical_body,
-                original_user_agent,
-                beta_features,
-                session_headers,
-                official_credential.as_ref(),
-                &mut foreign_compaction_handoff_retried,
-                &mut retry_reasons,
-                false,
-            )
-            .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    let error = anyhow::anyhow!("外来压缩检查点没有被替换");
-                    if has_more_candidates && !strict_aggregate_model {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
-                        continue 'request_attempts;
-                    }
-                    return native_compaction_unsupported_result(
-                        anyhow::Error::new(NativeCompactionUnsupported::history())
-                            .context(error.to_string()),
-                    );
-                }
-                Err(error) => {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "protocol_proxy.foreign_compaction_handoff_failed",
-                        json!({
-                            "relayId": relay.id,
-                            "relayName": relay.name,
-                            "stage": "request_conversion",
-                            "error": error.to_string()
-                        }),
-                    );
-                    if has_more_candidates && !strict_aggregate_model {
-                        crate::relay_rotation::record_relay_request_failure(&settings);
-                        continue 'request_attempts;
-                    }
-                    return native_compaction_unsupported_result(
-                        anyhow::Error::new(NativeCompactionUnsupported::history())
-                            .context(error.to_string()),
-                    );
-                }
-            }
-        }
         let (mut endpoint, mut upstream_body, mut wire_api, compaction) =
             match upstream_request_parts(
                 &relay,
@@ -4848,6 +4772,50 @@ async fn open_vendor_responses_request(
         // 被拒记忆按「供应商 + 这次实际使用的 Key / 账号」分开记（网关展开的 Key 候选、本地代理选中的 Key 都在
         // relay.api_key 里；官方登录成员按账号）。
         let foreign_scope = foreign_reasoning_scope(&relay, official_credential.as_ref());
+        // #3533：若该上游 scope 曾明确拒收过当前外来压缩检查点，用按 scope 隔离的缓存交接提前替换；
+        // 切回原签发上游（未拒收过）时绝不提前替换原生 checkpoint。
+        if wire_api == UpstreamWireApi::Responses
+            && !via_gateway
+            && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body)
+            && let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+                session_headers.thread_id,
+                session_headers.session_id,
+                &upstream_body,
+            )
+            && let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(&upstream_body)
+        {
+            let state_dir = crate::paths::default_app_state_dir();
+            let scope_clone = foreign_scope.clone();
+            let thread_clone = thread_id.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                crate::foreign_compaction_handoff::cached_handoff_for_scope(
+                    &state_dir,
+                    &scope_clone,
+                    &thread_clone,
+                    &digest,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(summary) = cached {
+                let replaced = crate::foreign_compaction_handoff::replace_foreign_compactions(
+                    &mut upstream_body,
+                    &summary,
+                );
+                if replaced > 0 {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "protocol_proxy.foreign_compaction_handoff_applied",
+                        json!({
+                            "relayId": relay.id,
+                            "relayName": relay.name,
+                            "replaced": replaced,
+                            "source": "remembered"
+                        }),
+                    );
+                }
+            }
+        }
         let mut compaction_dropped_now = false;
         if foreign_reasoning_handled {
             // 通用密文校验错误仍按上游规则重试；明确的压缩检查点拒收不写入这份记忆。
@@ -5286,6 +5254,8 @@ async fn open_vendor_responses_request(
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let foreign_compaction_possible = !foreign_compaction_handoff_retried
+            && wire_api == UpstreamWireApi::Responses
+            && !via_gateway
             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let content_rejection_possible = !reasoning_content_retried
             && crate::foreign_reasoning::has_reasoning_content(&upstream_body);
@@ -5339,33 +5309,22 @@ async fn open_vendor_responses_request(
                             )
                         }
                         Some(HistoryRejection::ForeignCompaction) => {
-                            match prepare_foreign_compaction_handoff(
+                            prepare_foreign_compaction_handoff(
                                 &relay,
-                                &mut upstream_body,
+                                &endpoint,
+                                &upstream_body,
+                                wire_api,
                                 original_user_agent,
                                 beta_features,
                                 session_headers,
                                 official_credential.as_ref(),
+                                "http_status",
+                                is_stream,
                                 &mut foreign_compaction_handoff_retried,
                                 &mut retry_reasons,
-                                true,
+                                &foreign_scope,
                             )
                             .await
-                            {
-                                Ok(retried) => retried,
-                                Err(error) => {
-                                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                                        "protocol_proxy.foreign_compaction_handoff_failed",
-                                        json!({
-                                            "relayId": relay.id,
-                                            "relayName": relay.name,
-                                            "stage": "http_status",
-                                            "error": error.to_string()
-                                        }),
-                                    );
-                                    false
-                                }
-                            }
                         }
                         Some(HistoryRejection::EncryptedContent) => {
                             prepare_foreign_reasoning_retry(
@@ -5974,6 +5933,8 @@ async fn open_vendor_responses_request(
             && foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let foreign_compaction_watch = !foreign_compaction_handoff_retried
+            && wire_api == UpstreamWireApi::Responses
+            && !via_gateway
             && crate::foreign_compaction_handoff::has_foreign_compaction(&upstream_body);
         let reasoning_content_watch = foreign_reasoning_handled
             && !reasoning_content_retried
@@ -6027,37 +5988,25 @@ async fn open_vendor_responses_request(
                             code.as_deref(),
                             message.as_deref(),
                         )
-                    {
-                        match prepare_foreign_compaction_handoff(
+                        && prepare_foreign_compaction_handoff(
                             &relay,
-                            &mut upstream_body,
+                            &endpoint,
+                            &upstream_body,
+                            wire_api,
                             original_user_agent,
                             beta_features,
                             session_headers,
                             official_credential.as_ref(),
+                            "buffered_stream",
+                            is_stream,
                             &mut foreign_compaction_handoff_retried,
                             &mut retry_reasons,
-                            true,
+                            &foreign_scope,
                         )
                         .await
-                        {
-                            Ok(true) => {
-                                candidate_index = attempt;
-                                continue 'request_attempts;
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "protocol_proxy.foreign_compaction_handoff_failed",
-                                    json!({
-                                        "relayId": relay.id,
-                                        "relayName": relay.name,
-                                        "stage": "buffered_stream",
-                                        "error": error.to_string()
-                                    }),
-                                );
-                            }
-                        }
+                    {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
                     }
                     // 整段缓冲：还没向 Codex 写出任何字节，流内拒收加密内容可以重发。
                     if foreign_stream_watch
@@ -6221,37 +6170,25 @@ async fn open_vendor_responses_request(
                             code.as_deref(),
                             message.as_deref(),
                         )
-                    {
-                        match prepare_foreign_compaction_handoff(
+                        && prepare_foreign_compaction_handoff(
                             &relay,
-                            &mut upstream_body,
+                            &endpoint,
+                            &upstream_body,
+                            wire_api,
                             original_user_agent,
                             beta_features,
                             session_headers,
                             official_credential.as_ref(),
+                            "stream",
+                            is_stream,
                             &mut foreign_compaction_handoff_retried,
                             &mut retry_reasons,
-                            true,
+                            &foreign_scope,
                         )
                         .await
-                        {
-                            Ok(true) => {
-                                candidate_index = attempt;
-                                continue 'request_attempts;
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "protocol_proxy.foreign_compaction_handoff_failed",
-                                    json!({
-                                        "relayId": relay.id,
-                                        "relayName": relay.name,
-                                        "stage": "stream",
-                                        "error": error.to_string()
-                                    }),
-                                );
-                            }
-                        }
+                    {
+                        candidate_index = attempt;
+                        continue 'request_attempts;
                     }
                     // 预读还没提交给 Codex：流内拒收加密内容就去掉一批后对同一候选重发。
                     if foreign_stream_watch
@@ -6484,381 +6421,160 @@ enum HistoryRejection {
     ReasoningContent,
 }
 
-static FOREIGN_COMPACTION_HANDOFF_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn foreign_compaction_thread_ids(
-    body: &Value,
-    session_headers: ProxySessionHeaders<'_>,
-) -> Vec<String> {
-    let mut ids = Vec::new();
-    for id in [
-        session_headers.thread_id,
-        session_headers.session_id,
-        session_headers.opencode_session,
-        body.get("prompt_cache_key").and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .filter(|id| !id.is_empty())
-    {
-        if !ids.iter().any(|seen| seen == id) {
-            ids.push(id.to_string());
-        }
-    }
-    ids
-}
-
-fn cached_foreign_compaction_handoff(
-    body: &Value,
-    session_headers: ProxySessionHeaders<'_>,
-) -> Option<(String, String, String)> {
-    let digest = crate::foreign_compaction_handoff::checkpoint_digest(body)?;
-    for thread_id in foreign_compaction_thread_ids(body, session_headers) {
-        if let Some(summary) = crate::foreign_compaction_handoff::load_cached(&thread_id, &digest) {
-            return Some((thread_id, digest, summary));
-        }
-    }
-    None
-}
-
-fn validate_handoff_completion(wire_api: UpstreamWireApi, body: &Value) -> anyhow::Result<String> {
-    let has_tool_output = |items: &[Value]| {
-        items.iter().any(|item| {
-            matches!(
-                item.get("type").and_then(Value::as_str),
-                Some(
-                    "function_call"
-                        | "custom_tool_call"
-                        | "local_shell_call"
-                        | "web_search_call"
-                        | "tool_use"
-                )
-            )
-        })
-    };
-    let summary = match wire_api {
-        UpstreamWireApi::Responses => {
-            anyhow::ensure!(
-                body.get("status").and_then(Value::as_str) == Some("completed"),
-                "交接摘要上游没有返回 completed 状态"
-            );
-            let output = body
-                .get("output")
-                .and_then(Value::as_array)
-                .context("交接摘要响应缺少 output")?;
-            anyhow::ensure!(!has_tool_output(output), "交接摘要意外调用了工具");
-            extract_summary_text_from_responses(body)
-        }
-        UpstreamWireApi::ChatCompletions => {
-            let choice = body
-                .pointer("/choices/0")
-                .context("交接摘要响应缺少 choices[0]")?;
-            anyhow::ensure!(
-                choice.get("finish_reason").and_then(Value::as_str) == Some("stop"),
-                "交接摘要上游没有以 stop 完整结束"
-            );
-            let message = choice.get("message").context("交接摘要响应缺少 message")?;
-            anyhow::ensure!(
-                message.get("tool_calls").is_none()
-                    && message.get("function_call").is_none()
-                    && !has_tool_output(std::slice::from_ref(message)),
-                "交接摘要意外调用了工具"
-            );
-            extract_summary_text_from_chat(body)
-        }
-        UpstreamWireApi::AnthropicMessages => {
-            anyhow::ensure!(
-                matches!(
-                    body.get("stop_reason").and_then(Value::as_str),
-                    Some("end_turn" | "stop_sequence")
-                ),
-                "交接摘要 Anthropic 上游没有正常结束"
-            );
-            let content = body
-                .get("content")
-                .and_then(Value::as_array)
-                .context("交接摘要响应缺少 content")?;
-            anyhow::ensure!(!has_tool_output(content), "交接摘要意外调用了工具");
-            content
-                .iter()
-                .filter_map(|part| {
-                    (part.get("type").and_then(Value::as_str) == Some("text"))
-                        .then(|| part.get("text").and_then(Value::as_str))
-                        .flatten()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        _ => anyhow::bail!("当前协议不支持交接摘要"),
-    };
-    let summary = summary.trim();
-    anyhow::ensure!(!summary.is_empty(), "交接摘要为空");
-    anyhow::ensure!(summary.len() <= 1024 * 1024, "交接摘要超过 1 MiB 上限");
-    Ok(summary.to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn generate_foreign_compaction_handoff(
-    relay: &crate::settings::RelayProfile,
-    source_body: &Value,
-    thread_id: &str,
-    transcript: &str,
-    original_user_agent: Option<&str>,
-    beta_features: Option<&str>,
-    session_headers: ProxySessionHeaders<'_>,
-    official_credential: Option<&crate::official_login::OfficialCredential>,
-) -> anyhow::Result<String> {
-    let model = source_body
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .context("交接摘要缺少目标模型")?;
-    let prompt = format!(
-        "{}\n\n<visible_history>\n{transcript}\n</visible_history>",
-        crate::foreign_compaction_handoff::SUMMARY_INSTRUCTION
-    );
-    let summary_request = json!({
-        "model": model,
-        "input": [{
-            "type": "message",
-            "role": "user",
-            "content": [{ "type": "input_text", "text": prompt }]
-        }],
-        "tools": [],
-        "tool_choice": "none",
-        "parallel_tool_calls": false,
-        "stream": false,
-        "store": false,
-        "max_output_tokens": 8000
-    });
-    let official_base = official_credential.map(|_| crate::official_login::official_base_url());
-    let (endpoint, upstream_body, wire_api, _) = upstream_request_parts(
-        relay,
-        summary_request,
-        "/responses",
-        Some(model),
-        false,
-        official_base.as_deref(),
-        session_headers,
-    )
-    .await?;
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        "protocol_proxy.foreign_compaction_summary_request",
-        json!({
-            "relayId": relay.id,
-            "relayName": relay.name,
-            "threadId": thread_id,
-            "model": model,
-            "wireApi": wire_api,
-            "transcriptBytes": transcript.len()
-        }),
-    );
-    let mut upstream = send_responses_upstream_request(
-        relay,
-        &endpoint,
-        &upstream_body,
-        wire_api,
-        false,
-        original_user_agent,
-        beta_features,
-        session_headers,
-        official_credential,
-        UPSTREAM_SLOW_HEADER_TIMEOUT,
-    )
-    .await?;
-    let status = upstream.status().as_u16();
-    let content_type = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let body = read_limited_upstream_body(&mut upstream, 4 * 1024 * 1024).await?;
-    anyhow::ensure!(
-        !response_body_is_stream(&content_type, &body),
-        "交接摘要上游意外返回了流式响应"
-    );
-    if !(200..300).contains(&status) {
-        let (message, kind, code, _) = upstream_error_parts(status, &content_type, &body);
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "protocol_proxy.foreign_compaction_summary_failed",
-            json!({
-                "relayId": relay.id,
-                "threadId": thread_id,
-                "status": status,
-                "type": kind,
-                "code": code,
-                "message": truncate_error_preview(&message)
-            }),
-        );
-        anyhow::bail!("交接摘要上游返回 HTTP {status}");
-    }
-    let value: Value = serde_json::from_slice(&body).context("交接摘要响应不是 JSON")?;
-    validate_handoff_completion(wire_api, &value)
-}
-
+/// 上游明确拒收外来压缩检查点（#3533）：按 `(thread_id, digest)` 粒度加锁，
+/// 从本机可见 rollout 读取历史并生成文字交接（摘要请求失败时回退为可见历史交接），
+/// 按 `scope` 写入缓存后由调用方重发当前候选一次。
 #[allow(clippy::too_many_arguments)]
 async fn prepare_foreign_compaction_handoff(
     relay: &crate::settings::RelayProfile,
-    upstream_body: &mut Value,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
     original_user_agent: Option<&str>,
     beta_features: Option<&str>,
     session_headers: ProxySessionHeaders<'_>,
     official_credential: Option<&crate::official_login::OfficialCredential>,
+    stage: &str,
+    is_stream: bool,
     retried: &mut bool,
     retry_reasons: &mut Vec<String>,
-    record_retry_reason: bool,
-) -> anyhow::Result<bool> {
-    let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(upstream_body) else {
-        return Ok(false);
-    };
-    let thread_ids = foreign_compaction_thread_ids(upstream_body, session_headers);
-    anyhow::ensure!(
-        !thread_ids.is_empty(),
-        "请求没有可用于读取本机历史的线程 ID"
-    );
-    for thread_id in &thread_ids {
-        if let Some(summary) = crate::foreign_compaction_handoff::load_cached(thread_id, &digest) {
-            let replaced = crate::foreign_compaction_handoff::replace_foreign_compactions(
-                upstream_body,
-                &summary,
-            );
-            if replaced == 0 {
-                return Ok(false);
-            }
-            *retried = true;
-            if record_retry_reason {
-                retry_reasons.push(crate::foreign_compaction_handoff::RETRY_REASON.to_string());
-            }
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "protocol_proxy.foreign_compaction_handoff",
-                json!({
-                    "relayId": relay.id,
-                    "relayName": relay.name,
-                    "threadId": thread_id,
-                    "checkpointDigest": digest,
-                    "replaced": replaced,
-                    "cacheHit": true
-                }),
-            );
-            return Ok(true);
-        }
-    }
-
-    let _generation = FOREIGN_COMPACTION_HANDOFF_LOCK.lock().await;
-    for thread_id in &thread_ids {
-        if let Some(summary) = crate::foreign_compaction_handoff::load_cached(thread_id, &digest) {
-            let replaced = crate::foreign_compaction_handoff::replace_foreign_compactions(
-                upstream_body,
-                &summary,
-            );
-            if replaced == 0 {
-                return Ok(false);
-            }
-            *retried = true;
-            if record_retry_reason {
-                retry_reasons.push(crate::foreign_compaction_handoff::RETRY_REASON.to_string());
-            }
-            return Ok(true);
-        }
-    }
-
-    let home = crate::codex_sqlite::default_codex_home_dir();
-    let mut selected = None;
-    let mut errors = Vec::new();
-    for thread_id in &thread_ids {
-        match crate::foreign_compaction_handoff::visible_transcript(&home, thread_id) {
-            Ok(transcript) => {
-                selected = Some((thread_id.clone(), transcript));
-                break;
-            }
-            Err(error) => errors.push(format!("{thread_id}: {error}")),
-        }
-    }
-    let (thread_id, transcript) = selected.with_context(|| {
-        format!(
-            "无法读取本机会话历史，不能生成外来压缩交接摘要：{}",
-            errors.join("; ")
-        )
-    })?;
-    let generated = generate_foreign_compaction_handoff(
-        relay,
+    scope: &str,
+) -> bool {
+    let Some(thread_id) = crate::foreign_compaction_handoff::extract_thread_id(
+        session_headers.thread_id,
+        session_headers.session_id,
         upstream_body,
-        &thread_id,
-        &transcript,
-        original_user_agent,
-        beta_features,
-        session_headers,
-        official_credential,
-    )
-    .await;
-    let (summary, handoff_source) = match generated {
-        Ok(summary) => {
-            if let Err(error) = crate::foreign_compaction_handoff::remember(
-                &thread_id,
-                &digest,
-                upstream_body
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                &summary,
-            ) {
+    ) else {
+        return false;
+    };
+    let Some(digest) = crate::foreign_compaction_handoff::checkpoint_digest(upstream_body) else {
+        return false;
+    };
+    let _guard = crate::foreign_compaction_handoff::lock_handoff_key(&thread_id, &digest).await;
+
+    let state_dir = crate::paths::default_app_state_dir();
+    let codex_home = crate::codex_sqlite::default_codex_home_dir();
+
+    // 并发或其它 scope 可能已经为同一 (thread_id, digest) 生成过交接文本，直接复用并登记当前 scope。
+    let state_for_lookup = state_dir.clone();
+    let thread_for_lookup = thread_id.clone();
+    let digest_for_lookup = digest.clone();
+    let existing = tokio::task::spawn_blocking(move || {
+        crate::foreign_compaction_handoff::cached_summary_any_scope(
+            &state_for_lookup,
+            &thread_for_lookup,
+            &digest_for_lookup,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let (summary, used_fallback) = if let Some(cached) = existing {
+        (cached, false)
+    } else {
+        let home_for_read = codex_home.clone();
+        let thread_for_read = thread_id.clone();
+        let transcript = match tokio::task::spawn_blocking(move || {
+            crate::foreign_compaction_handoff::visible_transcript(&home_for_read, &thread_for_read)
+        })
+        .await
+        {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "protocol_proxy.foreign_compaction_cache_failed",
-                    json!({ "threadId": thread_id, "error": error.to_string() }),
+                    "protocol_proxy.foreign_compaction_handoff_transcript_failed",
+                    json!({
+                        "relayId": relay.id,
+                        "relayName": relay.name,
+                        "stage": stage,
+                        "error": error.to_string(),
+                    }),
                 );
+                return false;
             }
-            (summary, "model_summary")
-        }
-        Err(error) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "protocol_proxy.foreign_compaction_summary_fallback",
-                json!({
-                    "relayId": relay.id,
-                    "relayName": relay.name,
-                    "threadId": thread_id,
-                    "error": error.to_string(),
-                    "transcriptBytes": transcript.len()
-                }),
-            );
-            // 可见历史已是完整交接；模型摘要只是压缩形式，不能因它失败而丢弃上下文。
-            if let Err(error) =
-                crate::foreign_compaction_handoff::remember_visible_transcript_fallback(
-                    &thread_id,
-                    &digest,
-                    &transcript,
-                )
-            {
-                return Err(error).context("无法缓存本机可见历史交接");
-            }
-            (transcript, "visible_transcript_fallback")
+            Err(_) => return false,
+        };
+
+        let model = upstream_body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&relay.model);
+        let summary_request = json!({
+            "model": model,
+            "instructions": crate::foreign_compaction_handoff::SUMMARY_INSTRUCTION,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": transcript }]
+            }],
+            "stream": false,
+            "store": false
+        });
+        let summary_attempt = match send_responses_upstream_request(
+            relay,
+            endpoint,
+            &summary_request,
+            wire_api,
+            false,
+            original_user_agent,
+            beta_features,
+            session_headers,
+            official_credential,
+            Duration::from_secs(60),
+        )
+        .await
+        {
+            Ok(response) if response.status().is_success() => response
+                .bytes()
+                .await
+                .ok()
+                .and_then(|bytes| crate::foreign_compaction_handoff::extract_summary_text(&bytes)),
+            _ => None,
+        };
+        match summary_attempt {
+            Some(text) => (text, false),
+            None => (
+                crate::foreign_compaction_handoff::fallback_handoff_from_transcript(&transcript),
+                true,
+            ),
         }
     };
-    let replaced =
-        crate::foreign_compaction_handoff::replace_foreign_compactions(upstream_body, &summary);
-    if replaced == 0 {
-        return Ok(false);
+
+    let state_for_save = state_dir.clone();
+    let scope_for_save = scope.to_string();
+    let thread_for_save = thread_id.clone();
+    let digest_for_save = digest.clone();
+    let summary_for_save = summary.clone();
+    let save_ok = tokio::task::spawn_blocking(move || {
+        crate::foreign_compaction_handoff::remember_handoff(
+            &state_for_save,
+            &scope_for_save,
+            &thread_for_save,
+            &digest_for_save,
+            &summary_for_save,
+        )
+    })
+    .await
+    .is_ok_and(|result| result.is_ok());
+    if !save_ok {
+        return false;
     }
+
     *retried = true;
-    if record_retry_reason {
-        retry_reasons.push(crate::foreign_compaction_handoff::RETRY_REASON.to_string());
-    }
+    retry_reasons.push(crate::foreign_compaction_handoff::RETRY_REASON.to_string());
     let _ = crate::diagnostic_log::append_diagnostic_log(
-        "protocol_proxy.foreign_compaction_handoff",
+        "protocol_proxy.foreign_compaction_handoff_retry",
         json!({
             "relayId": relay.id,
             "relayName": relay.name,
-            "threadId": thread_id,
-            "checkpointDigest": digest,
-            "replaced": replaced,
-            "cacheHit": false,
-            "summaryBytes": summary.len(),
-            "source": handoff_source
+            "stage": stage,
+            "stream": is_stream,
+            "fallback": used_fallback,
         }),
     );
-    Ok(true)
+    true
 }
 
 /// 上游不收推理项的明文 `content`（#2917，DeepSeek / GLM 转换回来的思考过程）：清空所有推理项的
@@ -17676,60 +17392,6 @@ mod callless_function_output_tests {
         );
         assert_eq!(input[1]["type"], "message");
         assert_eq!(input[1]["content"][0]["text"], "delegate");
-    }
-
-    #[test]
-    fn foreign_compaction_summary_requires_complete_text_without_tools() {
-        let responses = json!({
-            "status":"completed",
-            "output":[{"type":"message","role":"assistant","content":[
-                {"type":"output_text","text":"handoff"}
-            ]}]
-        });
-        assert_eq!(
-            validate_handoff_completion(UpstreamWireApi::Responses, &responses).unwrap(),
-            "handoff"
-        );
-        let mut incomplete = responses.clone();
-        incomplete["status"] = json!("incomplete");
-        assert!(validate_handoff_completion(UpstreamWireApi::Responses, &incomplete).is_err());
-        let tool = json!({
-            "status":"completed",
-            "output":[{"type":"function_call","name":"exec","arguments":"{}"}]
-        });
-        assert!(validate_handoff_completion(UpstreamWireApi::Responses, &tool).is_err());
-
-        let chat = json!({
-            "choices":[{"finish_reason":"stop","message":{"content":"chat handoff"}}]
-        });
-        assert_eq!(
-            validate_handoff_completion(UpstreamWireApi::ChatCompletions, &chat).unwrap(),
-            "chat handoff"
-        );
-        let anthropic = json!({
-            "stop_reason":"end_turn",
-            "content":[{"type":"text","text":"anthropic handoff"}]
-        });
-        assert_eq!(
-            validate_handoff_completion(UpstreamWireApi::AnthropicMessages, &anthropic).unwrap(),
-            "anthropic handoff"
-        );
-    }
-
-    #[test]
-    fn foreign_compaction_thread_ids_prefer_thread_and_deduplicate() {
-        let body = json!({"prompt_cache_key":"session"});
-        assert_eq!(
-            foreign_compaction_thread_ids(
-                &body,
-                ProxySessionHeaders {
-                    thread_id: Some("thread"),
-                    session_id: Some("session"),
-                    ..ProxySessionHeaders::default()
-                }
-            ),
-            vec!["thread".to_string(), "session".to_string()]
-        );
     }
 
     /// issue #3289：历史中段孤立（无 output）的 function_call 会被 Responses 上游

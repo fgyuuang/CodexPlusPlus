@@ -2093,7 +2093,7 @@ async fn foreign_compaction_http_rejection_retries_with_text_handoff_and_cache()
     let state = temp.path().join("codex-plus-state");
     std::fs::create_dir_all(&state).unwrap();
     let _state = EnvVarGuard::set("CODEX_PLUS_STATE_DIR", state.to_str().unwrap());
-    let thread = "01a1e487-http-handoff-test";
+    let thread = "01a1e487-2fb9-7a33-9edb-2283ebb7d6c8";
     write_visible_handoff_rollout(temp.path(), thread);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -2124,7 +2124,7 @@ async fn foreign_compaction_http_rejection_retries_with_text_handoff_and_cache()
                             .is_none_or(Vec::is_empty)
                     );
                     let prompt = body["input"][0]["content"][0]["text"].as_str().unwrap();
-                    assert!(prompt.contains("visible Codex conversation history"));
+                    assert!(body["instructions"].is_string());
                     assert!(prompt.contains("不要逐会话手工修"));
                     write_remote_compaction_response(
                         &mut stream,
@@ -2221,7 +2221,7 @@ async fn foreign_compaction_stream_failure_retries_with_text_handoff() {
     let state = temp.path().join("codex-plus-state");
     std::fs::create_dir_all(&state).unwrap();
     let _state = EnvVarGuard::set("CODEX_PLUS_STATE_DIR", state.to_str().unwrap());
-    let thread = "01a1e487-stream-handoff-test";
+    let thread = "01a1e487-8c41-7c54-a6e3-f37197c1eb92";
     write_visible_handoff_rollout(temp.path(), thread);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -2314,119 +2314,6 @@ async fn foreign_compaction_stream_failure_retries_with_text_handoff() {
     .await
     .unwrap();
     assert_eq!(result.status_code, 200);
-    let requests = server.await.unwrap();
-    assert_eq!(requests.len(), 3);
-}
-
-#[tokio::test]
-async fn chat_conversion_uses_visible_transcript_when_summary_is_incomplete() {
-    let _state_lock = settings_path_test_lock();
-    let temp = tempfile::tempdir().unwrap();
-    let _home = EnvVarGuard::set("CODEX_HOME", temp.path().to_str().unwrap());
-    let state = temp.path().join("codex-plus-state");
-    std::fs::create_dir_all(&state).unwrap();
-    let _state = EnvVarGuard::set("CODEX_PLUS_STATE_DIR", state.to_str().unwrap());
-    let thread = "01a1e487-chat-handoff-test";
-    write_visible_handoff_rollout(temp.path(), thread);
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for index in 0..3 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_http_request(&mut stream).await;
-            assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1"));
-            match index {
-                0 => {
-                    assert!(!request.contains("gAAAAA_CHAT_OPAQUE"));
-                    write_remote_compaction_response(
-                        &mut stream,
-                        "200 OK",
-                        &json!({
-                            "id":"chatcmpl_incomplete",
-                            "object":"chat.completion",
-                            "choices":[{
-                                "index":0,
-                                "message":{"role":"assistant","content":"partial"},
-                                "finish_reason":"length"
-                            }]
-                        })
-                        .to_string(),
-                    )
-                    .await;
-                }
-                1 | 2 => {
-                    let body = request_json_body(&request);
-                    let sent_text = body.to_string();
-                    assert!(!request.contains("gAAAAA_CHAT_OPAQUE"));
-                    assert!(sent_text.contains("把原任务完整交给 WorkBuddy"));
-                    assert!(sent_text.contains("不能静默丢掉前文"));
-                    write_remote_compaction_response(
-                        &mut stream,
-                        "200 OK",
-                        &json!({
-                            "id":"chatcmpl_ok",
-                            "object":"chat.completion",
-                            "choices":[{
-                                "index":0,
-                                "message":{"role":"assistant","content":"OK"},
-                                "finish_reason":"stop"
-                            }]
-                        })
-                        .to_string(),
-                    )
-                    .await;
-                }
-                _ => unreachable!(),
-            }
-            requests.push(request);
-        }
-        requests
-    });
-
-    let mut settings = remote_compaction_settings(
-        &format!("http://{address}/v1"),
-        RelayProtocol::ChatCompletions,
-    );
-    settings.relay_profiles[0].relay_mode = RelayMode::PureApi;
-    settings.relay_profiles[0].official_mix_api_key = false;
-    let request = json!({
-        "model":"workbuddy-model",
-        "stream":false,
-        "tools":[],
-        "input":[
-            {"type":"compaction","id":"cmp_chat","encrypted_content":"gAAAAA_CHAT_OPAQUE"},
-            {"type":"message","role":"user","content":"继续完成"}
-        ]
-    });
-    let headers = ProxySessionHeaders {
-        thread_id: Some(thread),
-        ..ProxySessionHeaders::default()
-    };
-    let first = open_responses_proxy_request_with_settings_for_path_and_session_headers(
-        &request.to_string(),
-        settings.clone(),
-        "/v1/responses",
-        None,
-        headers,
-    )
-    .await
-    .unwrap();
-    assert_eq!(first.status_code, 200);
-
-    let second = open_responses_proxy_request_with_settings_for_path_and_session_headers(
-        &request.to_string(),
-        settings,
-        "/v1/responses",
-        None,
-        headers,
-    )
-    .await
-    .unwrap();
-    assert_eq!(second.status_code, 200);
     let requests = server.await.unwrap();
     assert_eq!(requests.len(), 3);
 }

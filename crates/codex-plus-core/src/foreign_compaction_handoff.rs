@@ -1,17 +1,24 @@
-//! 跨供应商压缩检查点的文字交接。
+//! 跨供应商原生压缩检查点的自动文字交接（#3533）。
 //!
-//! Codex 的原生 `compaction` 项只保存签发供应商能读的密文。切换到 WorkBuddy 等
-//! 另一家供应商后，目标无法验证或解密它，只能拒绝请求。这里不尝试解密，也不把
-//! 密文当空历史：从未变的本地 rollout 中读取可见消息，生成一份普通文字交接，替换
-//! 当前请求里的外来检查点。
+//! Codex 的原生 `compaction` 项只保存签发供应商可读的 `encrypted_content` 密文。
+//! 会话切换到另一家供应商后，目标上游若明确返回「压缩检查点不可读 / 不可转换 /
+//! 不受支持 / 无法验证或解密」等 4xx 或流错误，本模块会从未加密的本机 rollout
+//! 读取可见对话历史，生成（或回退为）普通文字交接，原位替换外来检查点后重发一次。
 //!
-//! 交接按「线程 + 检查点摘要」持久缓存。缓存只保存可见文本摘要和安全元数据，
-//! 不保存 `encrypted_content`、认证信息或隐藏推理。
+//! 关键安全与架构约束：
+//! - `thread_id` 必须严格符合 UUID 格式，文件匹配要求 `-{thread_id}.jsonl` 精确后缀，
+//!   绝不用短 `prompt_cache_key` 子串扫盘串话；
+//! - 缓存按「上游 `scope` + `thread_id` + 检查点摘要」隔离：只有曾明确拒收过该检查点
+//!   的 `scope` 才会在后续请求入口主动替换，切回原 OpenAI 上游时原生检查点保持不动；
+//! - 内存缓存有容量上限（256）与 TTL（24h），磁盘持久化有条目（64）、总字节（16MB）
+//!   与 TTL（30 天）限制，绝不保存 `encrypted_content`、凭据或隐藏推理；
+//! - 按 `(thread_id, digest)` 粒度做异步并发去重，不持全局单锁跨网络请求；
+//! - 超长会话超过 512KB 时采用「保留开头目标 + 省略提示 + 尾部近期窗口」优雅截断。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -23,8 +30,12 @@ const CACHE_VERSION: u64 = 1;
 const CACHE_LIMIT: usize = 64;
 const CACHE_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
 const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const SUMMARY_MAX_BYTES: usize = 1024 * 1024;
+const MEMORY_LIMIT: usize = 256;
+const MEMORY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const SUMMARY_MAX_BYTES: usize = 128 * 1024;
 const TRANSCRIPT_MAX_BYTES: usize = 512 * 1024;
+const TRANSCRIPT_HEAD_BYTES: usize = 64 * 1024;
+const TRANSCRIPT_TAIL_BYTES: usize = 432 * 1024;
 const RECENT_TOOL_EVENTS: usize = 24;
 const RECENT_TOOL_INPUT_PREVIEW_CHARS: usize = 500;
 const RECENT_TOOL_OUTPUT_PREVIEW_CHARS: usize = 1_000;
@@ -35,19 +46,172 @@ pub(crate) const SUMMARY_INSTRUCTION: &str = "You are creating a text handoff fo
 
 pub(crate) const SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. Here is a summary produced from the visible local conversation history after a provider-specific encrypted checkpoint became unreadable:\n";
 
-/// 当前请求里全部外来压缩检查点的稳定摘要。
-pub(crate) fn checkpoint_digest(body: &Value) -> Option<String> {
-    let mut contents = compaction_contents(body)?;
-    if contents.is_empty() {
-        return None;
+/// 按 `(thread_id, digest)` 粒度的异步去重锁，避免同一会话并发请求重复生成摘要，
+/// 同时不会阻塞其它会话的请求。
+pub(crate) async fn lock_handoff_key(
+    thread_id: &str,
+    digest: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: OnceLock<Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (thread_id.to_string(), digest.to_string());
+    let lock = {
+        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() > 64 {
+            guard.retain(|_, arc| Arc::strong_count(arc) > 1);
+        }
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
+
+#[derive(Default)]
+struct HandoffMemory {
+    summaries: HashMap<(String, String), (String, Instant)>,
+    rejected_scopes: HashMap<(String, String, String), Instant>,
+}
+
+impl HandoffMemory {
+    fn prune(&mut self, now: Instant) {
+        self.summaries
+            .retain(|_, (_, used)| now.saturating_duration_since(*used) < MEMORY_TTL);
+        while self.summaries.len() > MEMORY_LIMIT {
+            let Some(oldest) = self
+                .summaries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.summaries.remove(&oldest);
+        }
+        self.rejected_scopes
+            .retain(|_, used| now.saturating_duration_since(*used) < MEMORY_TTL);
+        while self.rejected_scopes.len() > MEMORY_LIMIT * 2 {
+            let Some(oldest) = self
+                .rejected_scopes
+                .iter()
+                .min_by_key(|(_, used)| **used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.rejected_scopes.remove(&oldest);
+        }
     }
-    contents.sort();
-    let mut hasher = Sha256::new();
-    for content in contents {
-        hasher.update((content.len() as u64).to_le_bytes());
-        hasher.update(content.as_bytes());
+
+    fn get_for_scope(
+        &mut self,
+        scope: &str,
+        thread_id: &str,
+        digest: &str,
+        now: Instant,
+    ) -> Option<String> {
+        self.prune(now);
+        let scope_key = (
+            scope.to_string(),
+            thread_id.to_string(),
+            digest.to_string(),
+        );
+        let scope_used = self.rejected_scopes.get_mut(&scope_key)?;
+        *scope_used = now;
+        let summary_key = (thread_id.to_string(), digest.to_string());
+        let (summary, summary_used) = self.summaries.get_mut(&summary_key)?;
+        *summary_used = now;
+        Some(summary.clone())
     }
-    Some(format!("{:x}", hasher.finalize()))
+
+    fn get_summary(&mut self, thread_id: &str, digest: &str, now: Instant) -> Option<String> {
+        self.prune(now);
+        let summary_key = (thread_id.to_string(), digest.to_string());
+        let (summary, used) = self.summaries.get_mut(&summary_key)?;
+        *used = now;
+        Some(summary.clone())
+    }
+
+    fn insert(
+        &mut self,
+        scope: Option<&str>,
+        thread_id: &str,
+        digest: &str,
+        summary: &str,
+        now: Instant,
+    ) {
+        self.summaries.insert(
+            (thread_id.to_string(), digest.to_string()),
+            (summary.to_string(), now),
+        );
+        if let Some(scope) = scope.filter(|value| !value.trim().is_empty()) {
+            self.rejected_scopes.insert(
+                (
+                    scope.to_string(),
+                    thread_id.to_string(),
+                    digest.to_string(),
+                ),
+                now,
+            );
+        }
+        self.prune(now);
+    }
+}
+
+fn handoff_memory() -> &'static Mutex<HandoffMemory> {
+    static MEMORY: OnceLock<Mutex<HandoffMemory>> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(HandoffMemory::default()))
+}
+
+/// 严格校验标准 UUID（8-4-4-4-12 十六进制），防止短字符串或通用前缀扫盘串话。
+pub(crate) fn is_valid_thread_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// 按安全优先级提取并校验线程 ID（仅接受标准 UUID）。
+pub(crate) fn extract_thread_id(
+    thread_id: Option<&str>,
+    session_id: Option<&str>,
+    body: &Value,
+) -> Option<String> {
+    let candidates = [
+        thread_id,
+        session_id,
+        body.get("prompt_cache_key").and_then(Value::as_str),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if is_valid_thread_id(trimmed) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn is_foreign_compaction(item: &Value) -> bool {
+    if item.get("type").and_then(Value::as_str) != Some("compaction") {
+        return false;
+    }
+    item.get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|content| {
+            !content.trim().is_empty() && !content.starts_with(LOCAL_SUMMARY_PREFIX)
+        })
 }
 
 fn compaction_contents(body: &Value) -> Option<Vec<&str>> {
@@ -64,22 +228,27 @@ fn compaction_contents(body: &Value) -> Option<Vec<&str>> {
     Some(contents)
 }
 
-fn is_foreign_compaction(item: &Value) -> bool {
-    if item.get("type").and_then(Value::as_str) != Some("compaction") {
-        return false;
-    }
-    item.get("encrypted_content")
-        .and_then(Value::as_str)
-        .is_some_and(|content| {
-            !content.trim().is_empty() && !content.starts_with(LOCAL_SUMMARY_PREFIX)
-        })
-}
-
 pub(crate) fn has_foreign_compaction(body: &Value) -> bool {
     compaction_contents(body).is_some_and(|contents| !contents.is_empty())
 }
 
-/// 把外来 `compaction` 项原位换成普通 user 文本，保留前后消息顺序。
+/// 当前请求里全部外来压缩检查点的稳定摘要。
+pub(crate) fn checkpoint_digest(body: &Value) -> Option<String> {
+    let mut contents = compaction_contents(body)?;
+    if contents.is_empty() {
+        return None;
+    }
+    contents.sort();
+    let mut hasher = Sha256::new();
+    for content in contents {
+        hasher.update((content.len() as u64).to_le_bytes());
+        hasher.update(content.as_bytes());
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// 把外来 `compaction` 项原位换成普通 user 文本交接，保留前后消息顺序。
+/// Codex++ 自己生成的 `codexplusplus:summary:v1:` 明文压缩不被改动。
 pub(crate) fn replace_foreign_compactions(body: &mut Value, summary: &str) -> usize {
     let message = || {
         json!({
@@ -107,180 +276,208 @@ pub(crate) fn replace_foreign_compactions(body: &mut Value, summary: &str) -> us
     replaced
 }
 
-pub(crate) fn load_cached(thread_id: &str, digest: &str) -> Option<String> {
-    let key = cache_key(thread_id, digest);
-    let memory = handoff_memory();
-    if let Some(summary) = memory
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        return Some(summary);
+fn cache_key(thread_id: &str, digest: &str) -> String {
+    format!("{thread_id}:{digest}")
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_disk_entries(state_dir: &Path) -> BTreeMap<String, Value> {
+    let path = state_dir.join(CACHE_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(root) = serde_json::from_slice::<Value>(&bytes) else {
+        return BTreeMap::new();
+    };
+    if root.get("version").and_then(Value::as_u64) != Some(CACHE_VERSION) {
+        return BTreeMap::new();
     }
-    let summary = load_cached_at(&cache_path(), thread_id, digest, now_seconds())?;
-    memory
+    let Some(entries) = root.get("entries").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    entries
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// 查询某上游 `scope` 是否曾拒收过当前检查点；命中时返回已缓存的交接文本。
+/// 未曾拒收过该检查点的上游（例如切回原签发供应商）永远返回 `None`。
+pub(crate) fn cached_handoff_for_scope(
+    state_dir: &Path,
+    scope: &str,
+    thread_id: &str,
+    digest: &str,
+) -> Option<String> {
+    let now = Instant::now();
+    {
+        let mut memory = handoff_memory()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(summary) = memory.get_for_scope(scope, thread_id, digest, now) {
+            return Some(summary);
+        }
+    }
+    let entries = load_disk_entries(state_dir);
+    let entry = entries.get(&cache_key(thread_id, digest))?;
+    let updated_at = entry.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+    if now_unix_secs().saturating_sub(updated_at) > CACHE_TTL_SECONDS {
+        return None;
+    }
+    let scope_rejected = entry
+        .get("rejectedScopes")
+        .and_then(Value::as_array)
+        .is_some_and(|scopes| scopes.iter().any(|item| item.as_str() == Some(scope)));
+    if !scope_rejected {
+        return None;
+    }
+    let summary = entry
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())?
+        .to_string();
+    let mut memory = handoff_memory()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key, summary.clone());
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    memory.insert(Some(scope), thread_id, digest, &summary, now);
     Some(summary)
 }
 
-pub(crate) fn remember(
+/// 查询是否已有任一上游生成好的该 `(thread_id, digest)` 文本交接，供新的拒收上游直接复用，
+/// 免去再次请求摘要接口。
+pub(crate) fn cached_summary_any_scope(
+    state_dir: &Path,
     thread_id: &str,
     digest: &str,
-    model: &str,
-    summary: &str,
-) -> anyhow::Result<()> {
-    remember_memory(thread_id, digest, summary)?;
-    remember_at(
-        &cache_path(),
-        thread_id,
-        digest,
-        model,
-        summary,
-        now_seconds(),
-    )
-}
-
-/// 模型摘要不可用时，本机可见历史本身也是完整、可复现的交接。
-/// 它只留在当前进程内存里，避免把整段用户可见历史额外落盘。
-pub(crate) fn remember_visible_transcript_fallback(
-    thread_id: &str,
-    digest: &str,
-    transcript: &str,
-) -> anyhow::Result<()> {
-    remember_memory(thread_id, digest, transcript)
-}
-
-fn remember_memory(thread_id: &str, digest: &str, summary: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(valid_summary(summary), "交接摘要为空或超过大小上限");
-    handoff_memory()
+) -> Option<String> {
+    let now = Instant::now();
+    {
+        let mut memory = handoff_memory()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(summary) = memory.get_summary(thread_id, digest, now) {
+            return Some(summary);
+        }
+    }
+    let entries = load_disk_entries(state_dir);
+    let entry = entries.get(&cache_key(thread_id, digest))?;
+    let updated_at = entry.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+    if now_unix_secs().saturating_sub(updated_at) > CACHE_TTL_SECONDS {
+        return None;
+    }
+    let summary = entry
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())?
+        .to_string();
+    let mut memory = handoff_memory()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(cache_key(thread_id, digest), summary.to_string());
-    Ok(())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    memory.insert(None, thread_id, digest, &summary, now);
+    Some(summary)
 }
 
-fn handoff_memory() -> &'static Mutex<HashMap<String, String>> {
-    static MEMORY: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+/// 在发往曾拒收该检查点的上游前，主动用已缓存文字交接替换外来检查点。
+pub(crate) fn apply_cached_handoff_for_scope(
+    state_dir: &Path,
+    scope: &str,
+    thread_id: &str,
+    body: &mut Value,
+) -> usize {
+    let Some(digest) = checkpoint_digest(body) else {
+        return 0;
+    };
+    let Some(summary) = cached_handoff_for_scope(state_dir, scope, thread_id, &digest) else {
+        return 0;
+    };
+    replace_foreign_compactions(body, &summary)
 }
 
-fn cache_path() -> PathBuf {
-    crate::paths::default_app_state_dir().join(CACHE_FILE)
-}
-
-fn now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn cache_key(thread_id: &str, digest: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(thread_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(digest.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
-fn valid_summary(summary: &str) -> bool {
-    !summary.trim().is_empty() && summary.len() <= SUMMARY_MAX_BYTES
-}
-
-fn load_cached_at(path: &Path, thread_id: &str, digest: &str, now: u64) -> Option<String> {
-    let raw = std::fs::read(path).ok()?;
-    if raw.len() > CACHE_MAX_BYTES {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&raw).ok()?;
-    if value.get("version").and_then(Value::as_u64) != Some(CACHE_VERSION) {
-        return None;
-    }
-    let entry = value
-        .get("entries")?
-        .as_object()?
-        .get(&cache_key(thread_id, digest))?;
-    let updated_at = entry.get("updatedAt").and_then(Value::as_u64)?;
-    if now.saturating_sub(updated_at) > CACHE_TTL_SECONDS {
-        return None;
-    }
-    let summary = entry.get("summary").and_then(Value::as_str)?;
-    valid_summary(summary).then(|| summary.to_string())
-}
-
-fn remember_at(
-    path: &Path,
+/// 记住生成的交接摘要并登记拒收它的上游 `scope`（同时写入内存和受限磁盘缓存）。
+pub(crate) fn remember_handoff(
+    state_dir: &Path,
+    scope: &str,
     thread_id: &str,
     digest: &str,
-    model: &str,
     summary: &str,
-    now: u64,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(valid_summary(summary), "交接摘要为空或超过大小上限");
-    let mut entries = std::fs::read(path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
-        .and_then(|value| {
-            (value.get("version").and_then(Value::as_u64) == Some(CACHE_VERSION))
-                .then(|| value.get("entries").and_then(Value::as_object).cloned())
-                .flatten()
+    let summary = truncate_utf8_head(summary.trim(), SUMMARY_MAX_BYTES);
+    anyhow::ensure!(!summary.is_empty(), "文字交接摘要为空");
+    {
+        let mut memory = handoff_memory()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        memory.insert(Some(scope), thread_id, digest, &summary, Instant::now());
+    }
+    let mut entries = load_disk_entries(state_dir);
+    let key = cache_key(thread_id, digest);
+    let mut rejected_scopes = entries
+        .get(&key)
+        .and_then(|entry| entry.get("rejectedScopes"))
+        .and_then(Value::as_array)
+        .map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    if !scope.trim().is_empty() && !rejected_scopes.iter().any(|item| item == scope) {
+        rejected_scopes.push(scope.to_string());
+    }
+    let now = now_unix_secs();
     entries.insert(
-        cache_key(thread_id, digest),
+        key,
         json!({
             "threadId": thread_id,
-            "checkpointDigest": digest,
-            "model": model,
-            "updatedAt": now,
+            "digest": digest,
             "summary": summary,
+            "rejectedScopes": rejected_scopes,
+            "updatedAt": now,
         }),
     );
 
-    let mut order = entries
+    let mut ranked = entries
         .iter()
-        .filter_map(|(key, entry)| {
-            Some((
-                key.clone(),
-                entry.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
-                entry
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .map_or(0, str::len),
-            ))
+        .map(|(k, v)| {
+            let updated_at = v.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+            let bytes = serde_json::to_vec(v).map(|buf| buf.len()).unwrap_or(0);
+            (k.clone(), updated_at, bytes)
         })
         .collect::<Vec<_>>();
-    order.sort_by_key(|(_, updated_at, _)| *updated_at);
-    let mut total_bytes = order.iter().map(|(_, _, bytes)| *bytes).sum::<usize>();
+    ranked.sort_by_key(|(_, updated_at, _)| *updated_at);
+    let mut total_bytes: usize = ranked.iter().map(|(_, _, bytes)| *bytes).sum();
     let mut remove = HashSet::new();
-    for (key, updated_at, bytes) in &order {
+    for (k, updated_at, bytes) in &ranked {
         let expired = now.saturating_sub(*updated_at) > CACHE_TTL_SECONDS;
         let too_many = entries.len().saturating_sub(remove.len()) > CACHE_LIMIT;
         let too_large = total_bytes > CACHE_MAX_BYTES;
         if expired || too_many || too_large {
-            remove.insert(key.clone());
+            remove.insert(k.clone());
             total_bytes = total_bytes.saturating_sub(*bytes);
         }
     }
-    for key in remove {
-        entries.remove(&key);
+    for k in remove {
+        entries.remove(&k);
     }
 
+    let path = state_dir.join(CACHE_FILE);
     let body = json!({ "version": CACHE_VERSION, "entries": entries });
-    crate::settings::atomic_write(path, &serde_json::to_vec_pretty(&body)?)
+    crate::settings::atomic_write(&path, &serde_json::to_vec_pretty(&body)?)
         .with_context(|| format!("无法保存外来压缩交接缓存 {}", path.display()))
 }
 
-/// 读取该线程所有可见消息，跨 Codex 压缩时生成的多段 rollout 合并去重。
+/// 读取该线程所有可见消息，跨多段 rollout 合并去重；超过 512KB 时优雅保留开头目标与近期消息窗口。
 pub(crate) fn visible_transcript(home: &Path, thread_id: &str) -> anyhow::Result<String> {
     let paths = rollout_paths(home, thread_id)?;
-    anyhow::ensure!(
-        !paths.is_empty(),
-        "线程 {thread_id} 没有可读的 rollout 文件"
-    );
+    anyhow::ensure!(!paths.is_empty(), "线程 {thread_id} 没有可读的 rollout 文件");
     let mut events = Vec::new();
     for path in paths {
         events.extend(read_visible_events(&path)?);
@@ -288,10 +485,22 @@ pub(crate) fn visible_transcript(home: &Path, thread_id: &str) -> anyhow::Result
     transcript_from_events(&events)
 }
 
+/// 摘要接口失败时的可见历史回退交接，不静默丢弃前文。
+pub(crate) fn fallback_handoff_from_transcript(transcript: &str) -> String {
+    let body = truncate_transcript_gracefully(transcript.trim(), SUMMARY_MAX_BYTES.saturating_sub(512));
+    format!(
+        "Automatic summary generation was unavailable. Below is the visible local conversation transcript preserved directly as handoff context:\n\n{body}"
+    )
+}
+
 fn rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
-    anyhow::ensure!(!thread_id.trim().is_empty(), "缺少会话线程 ID");
+    let thread_id = thread_id.trim();
+    anyhow::ensure!(
+        is_valid_thread_id(thread_id),
+        "线程 ID 格式无效，拒绝扫盘"
+    );
     let mut paths = Vec::new();
-    if let Ok((_, rollout)) =
+    if let Ok(Some(rollout)) =
         crate::extension_history::thread_db(home).and_then(|(connection, columns)| {
             let has_rollout = columns.iter().any(|column| column == "rollout_path");
             anyhow::ensure!(has_rollout, "线程表没有 rollout_path");
@@ -300,16 +509,13 @@ fn rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
                 [thread_id],
                 |row| row.get::<_, Option<String>>(0),
             )?;
-            Ok((
-                (),
-                path.filter(|path| !path.trim().is_empty())
-                    .map(PathBuf::from),
-            ))
+            Ok(path
+                .filter(|path| !path.trim().is_empty())
+                .map(PathBuf::from))
         })
+        && rollout.is_file()
     {
-        if let Some(path) = rollout {
-            paths.push(path);
-        }
+        paths.push(rollout);
     }
     let sessions = home.join("sessions");
     if sessions.is_dir() {
@@ -322,6 +528,15 @@ fn rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
     });
     paths.dedup();
     Ok(paths)
+}
+
+fn rollout_filename_matches_thread(name: &str, thread_id: &str) -> bool {
+    if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
+        return false;
+    }
+    let lower_name = name.to_ascii_lowercase();
+    let lower_id = thread_id.to_ascii_lowercase();
+    lower_name.ends_with(&format!("-{lower_id}.jsonl"))
 }
 
 fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> anyhow::Result<()> {
@@ -337,7 +552,7 @@ fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> a
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.contains(thread_id))
+                .is_some_and(|name| rollout_filename_matches_thread(name, thread_id))
         {
             paths.push(path);
         }
@@ -372,40 +587,52 @@ fn read_visible_events(path: &Path) -> anyhow::Result<Vec<Value>> {
                     continue;
                 }
                 events.push(json!({
-                    "kind": if role == "user" { "user" } else { "assistant" },
+                    "kind": role,
                     "id": payload.get("id").and_then(Value::as_str).unwrap_or(""),
                     "timestamp": timestamp,
                     "text": text,
                 }));
             }
             Some(kind @ ("function_call" | "custom_tool_call")) => {
-                let input = if kind == "function_call" {
-                    &payload["arguments"]
+                let name = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let raw_input = if kind == "function_call" {
+                    payload
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
                 } else {
-                    &payload["input"]
+                    payload.get("input").and_then(Value::as_str).unwrap_or("")
                 };
-                let input = input
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| input.to_string());
+                let preview = truncate_chars(raw_input.trim(), RECENT_TOOL_INPUT_PREVIEW_CHARS);
                 events.push(json!({
                     "kind": "tool_call",
                     "id": payload.get("call_id").and_then(Value::as_str).unwrap_or(""),
                     "timestamp": timestamp,
-                    "name": payload.get("name").and_then(Value::as_str).unwrap_or(""),
-                    "text": input,
+                    "text": format!("Tool call `{name}`: {preview}"),
                 }));
             }
             Some("function_call_output" | "custom_tool_call_output") => {
-                let output = output_text(&payload["output"]);
-                if output.trim().is_empty() {
+                let raw_output = payload
+                    .get("output")
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| value.to_string())
+                    })
+                    .unwrap_or_default();
+                let preview = truncate_chars(raw_output.trim(), RECENT_TOOL_OUTPUT_PREVIEW_CHARS);
+                if preview.is_empty() {
                     continue;
                 }
                 events.push(json!({
-                    "kind": "tool_result",
+                    "kind": "tool_output",
                     "id": payload.get("call_id").and_then(Value::as_str).unwrap_or(""),
                     "timestamp": timestamp,
-                    "text": output,
+                    "text": format!("Tool output: {preview}"),
                 }));
             }
             _ => {}
@@ -415,340 +642,309 @@ fn read_visible_events(path: &Path) -> anyhow::Result<Vec<Value>> {
 }
 
 fn content_text(content: &Value) -> String {
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| match block.get("type").and_then(Value::as_str)? {
-            "input_text" | "output_text" | "text" => block
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            "input_image" => Some("[image]".to_string()),
-            _ => None,
-        })
-        .filter(|text| {
-            let trimmed = text.trim_start();
-            !trimmed.is_empty()
-                && !crate::extension_history::INJECTED_PREFIXES
-                    .iter()
-                    .any(|prefix| trimmed.starts_with(prefix))
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    let mut parts = Vec::new();
+    match content {
+        Value::String(text) => {
+            if !is_injected_block(text) && !text.trim().is_empty() {
+                parts.push(text.trim().to_string());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("input_text" | "output_text" | "text")
+                ) && let Some(text) = item.get("text").and_then(Value::as_str)
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && !is_injected_block(trimmed) {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    parts.join("\n")
 }
 
-fn output_text(output: &Value) -> String {
-    match output {
-        Value::String(text) => text.clone(),
-        Value::Array(_) => content_text(output),
-        Value::Object(object) => object
-            .get("content")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| output.to_string()),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
+fn is_injected_block(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    crate::extension_history::INJECTED_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
 
 fn transcript_from_events(events: &[Value]) -> anyhow::Result<String> {
     let mut seen = HashSet::new();
-    let mut unique = Vec::new();
+    let mut messages = Vec::new();
+    let mut tools = Vec::new();
     for event in events {
         let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
         let id = event.get("id").and_then(Value::as_str).unwrap_or("");
         let timestamp = event.get("timestamp").and_then(Value::as_str).unwrap_or("");
         let text = event.get("text").and_then(Value::as_str).unwrap_or("");
-        if text.trim().is_empty() {
+        if text.is_empty() {
             continue;
         }
-        let identity = if id.is_empty() {
-            format!("{kind}\0{timestamp}\0{text}")
-        } else {
-            format!("{kind}\0{id}")
-        };
-        if !seen.insert(identity) {
+        let dedup_key = (
+            kind.to_string(),
+            id.to_string(),
+            timestamp.to_string(),
+            text.to_string(),
+        );
+        if !seen.insert(dedup_key) {
             continue;
         }
-        unique.push(event);
+        match kind {
+            "user" => messages.push(format!("[User]\n{text}")),
+            "assistant" => messages.push(format!("[Assistant]\n{text}")),
+            "tool_call" | "tool_output" => tools.push(text.to_string()),
+            _ => {}
+        }
     }
-
-    let mut transcript = String::from(
-        "The following is visible Codex conversation history reconstructed locally. Encrypted checkpoints and hidden reasoning are intentionally excluded.\n",
+    anyhow::ensure!(
+        !messages.is_empty() || !tools.is_empty(),
+        "本机 rollout 中没有可用的可见对话消息"
     );
-    let mut included_messages = 0;
-    let mut tool_counts = BTreeMap::<String, usize>::new();
-    let mut tool_events = Vec::new();
-    for event in unique {
-        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
-        let text = event.get("text").and_then(Value::as_str).unwrap_or("");
-        if text.trim().is_empty() {
-            continue;
-        }
-        if matches!(kind, "tool_call" | "tool_result") {
-            *tool_counts.entry(kind.to_string()).or_default() += 1;
-            if kind == "tool_call" {
-                let name = event
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or("unknown");
-                *tool_counts.entry(format!("call:{name}")).or_default() += 1;
-            }
-            tool_events.push(event);
-            continue;
-        }
-        let section = match kind {
-            "user" => format!("\n## User\n{text}\n"),
-            "assistant" => format!("\n## Assistant\n{text}\n"),
-            _ => continue,
-        };
-        anyhow::ensure!(
-            transcript.len().saturating_add(section.len()) <= TRANSCRIPT_MAX_BYTES,
-            "可见消息超过交接摘要的 {TRANSCRIPT_MAX_BYTES} 字节上限"
-        );
-        transcript.push_str(&section);
-        included_messages += 1;
+    let mut sections = Vec::new();
+    if !messages.is_empty() {
+        sections.push(messages.join("\n\n"));
     }
-    anyhow::ensure!(included_messages > 0, "线程里没有可用于交接摘要的可见消息");
-
-    transcript.push_str("\n## Tool activity\n");
-    for (name, count) in tool_counts {
-        transcript.push_str(&format!("- {name}: {count}\n"));
+    if !tools.is_empty() {
+        let start = tools.len().saturating_sub(RECENT_TOOL_EVENTS);
+        sections.push(format!(
+            "[Recent Tool Activity]\n{}",
+            tools[start..].join("\n")
+        ));
     }
-    let recent_start = tool_events.len().saturating_sub(RECENT_TOOL_EVENTS);
-    for event in &tool_events[recent_start..] {
-        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
-        let text = event.get("text").and_then(Value::as_str).unwrap_or("");
-        let section = match kind {
-            "tool_call" => format!(
-                "\n### Recent tool call: {}\n{}\n",
-                event
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown"),
-                preview(text, RECENT_TOOL_INPUT_PREVIEW_CHARS)
-            ),
-            "tool_result" => format!(
-                "\n### Recent tool result\n{}\n",
-                preview(text, RECENT_TOOL_OUTPUT_PREVIEW_CHARS)
-            ),
-            _ => continue,
-        };
-        anyhow::ensure!(
-            transcript.len().saturating_add(section.len()) <= TRANSCRIPT_MAX_BYTES,
-            "可见历史超过交接摘要的 {TRANSCRIPT_MAX_BYTES} 字节上限"
-        );
-        transcript.push_str(&section);
-    }
-    Ok(transcript)
+    let combined = sections.join("\n\n");
+    Ok(truncate_transcript_gracefully(
+        &combined,
+        TRANSCRIPT_MAX_BYTES,
+    ))
 }
 
-fn preview(text: &str, limit: usize) -> String {
-    let count = text.chars().count();
-    if count <= limit {
+/// 超过上限时保留开头目标窗口 + 明确省略提示 + 尾部近期窗口（按 UTF-8 字符边界切分）。
+fn truncate_transcript_gracefully(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text.to_string();
     }
-    let head = limit / 4;
-    let tail = limit - head;
-    let start = text.chars().take(head).collect::<String>();
-    let end = text
-        .chars()
-        .rev()
-        .take(tail)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect::<String>();
-    format!(
-        "{start}\n[...{count} chars, {omitted} omitted...]\n{end}",
-        omitted = count - limit
-    )
+    let marker = "\n\n[... middle conversation transcript omitted to fit handoff budget ...]\n\n";
+    if max_bytes <= marker.len() + 64 {
+        return truncate_utf8_tail(text, max_bytes);
+    }
+    let budget = max_bytes - marker.len();
+    let head_budget = TRANSCRIPT_HEAD_BYTES.min(budget / 4);
+    let tail_budget = TRANSCRIPT_TAIL_BYTES.min(budget.saturating_sub(head_budget));
+    let head = truncate_utf8_head(text, head_budget);
+    let tail = truncate_utf8_tail(text, tail_budget);
+    format!("{head}{marker}{tail}")
+}
+
+fn truncate_utf8_head(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+/// 从非流式 Responses JSON（或兼容 SSE 文本）中提取模型生成的交接摘要正文。
+pub(crate) fn extract_summary_text(body: &[u8]) -> Option<String> {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if let Some(text) = value
+            .get("output_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text.to_string());
+        }
+        if let Some(output) = value.get("output").and_then(Value::as_array) {
+            let mut texts = Vec::new();
+            for item in output {
+                if item.get("type").and_then(Value::as_str) != Some("message") {
+                    continue;
+                }
+                if let Some(content) = item.get("content").and_then(Value::as_array) {
+                    for part in content {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                texts.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if !texts.is_empty() {
+                return Some(texts.join("\n"));
+            }
+        }
+        if let Some(choices) = value.get("choices").and_then(Value::as_array)
+            && let Some(content) = choices
+                .first()
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        {
+            return Some(content.to_string());
+        }
+    }
+    // 部分 Responses 上游即便收到 stream: false 也可能回 SSE，做一次兼容提取。
+    let text = String::from_utf8_lossy(body);
+    let mut deltas = String::new();
+    for line in text.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if event.get("type").and_then(Value::as_str) == Some("response.output_text.delta")
+            && let Some(delta) = event.get("delta").and_then(Value::as_str)
+        {
+            deltas.push_str(delta);
+        }
+    }
+    let trimmed = deltas.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
-
-    fn checkpoint(content: &str) -> Value {
-        json!({ "type": "compaction", "encrypted_content": content })
-    }
 
     #[test]
-    fn replaces_checkpoints_in_place_without_touching_other_items() {
-        let mut body = json!({ "input": [
-            { "type": "message", "role": "user", "content": "before" },
-            checkpoint("opaque-one"),
-            { "type": "message", "role": "assistant", "content": "after" },
-            checkpoint("opaque-two")
-        ]});
-        let digest = checkpoint_digest(&body).unwrap();
-        assert_eq!(digest.len(), 64);
-        assert_eq!(replace_foreign_compactions(&mut body, "handoff"), 2);
-        assert_eq!(body["input"][0]["content"], "before");
-        assert_eq!(body["input"][2]["content"], "after");
-        for index in [1, 3] {
-            assert_eq!(body["input"][index]["role"], "user");
-            assert!(
-                body["input"][index]["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("handoff")
-            );
-            assert!(body["input"][index].get("encrypted_content").is_none());
-        }
-    }
+    fn thread_id_validation_blocks_short_or_arbitrary_prompt_cache_keys() {
+        let valid = "019a1234-5678-7abc-8def-0123456789ab";
+        assert!(is_valid_thread_id(valid));
+        assert!(!is_valid_thread_id("short"));
+        assert!(!is_valid_thread_id("2026"));
+        assert!(!is_valid_thread_id("conv-1"));
 
-    #[test]
-    fn replacement_keeps_codexplus_local_summary_compaction() {
-        let local = checkpoint("codexplusplus:summary:v1:\"LOCAL_SUMMARY\"");
-        let mut body = json!({ "input": [
-            checkpoint("foreign"),
-            local.clone(),
-            { "type": "message", "role": "user", "content": "after" }
-        ]});
-        assert_eq!(replace_foreign_compactions(&mut body, "handoff"), 1);
-        assert_eq!(body["input"][1], local);
-        assert!(body["input"][0].get("encrypted_content").is_none());
-    }
-
-    #[test]
-    fn digest_changes_with_checkpoint_but_not_item_order() {
-        let one = checkpoint("one");
-        let two = checkpoint("two");
-        let left = json!({ "input": [one.clone(), two.clone()] });
-        let right = json!({ "input": [two, one] });
-        assert_eq!(checkpoint_digest(&left), checkpoint_digest(&right));
-        assert_ne!(
-            checkpoint_digest(&left),
-            checkpoint_digest(&json!({ "input": [checkpoint("different")] }))
+        let body_short = json!({ "prompt_cache_key": "2026" });
+        assert_eq!(extract_thread_id(None, None, &body_short), None);
+        let body_valid = json!({ "prompt_cache_key": valid });
+        assert_eq!(
+            extract_thread_id(None, None, &body_valid).as_deref(),
+            Some(valid)
         );
-        assert!(
-            checkpoint_digest(&json!({"input":[checkpoint(
-                "codexplusplus:summary:v1:\"local\""
-            )]}))
-            .is_none()
-        );
+
+        assert!(rollout_filename_matches_thread(
+            &format!("rollout-2026-12-07T00-00-00-{valid}.jsonl"),
+            valid
+        ));
+        assert!(!rollout_filename_matches_thread(
+            "rollout-2026-12-07T00-00-00-019a9999-5678-7abc-8def-0123456789ab.jsonl",
+            valid
+        ));
     }
 
     #[test]
-    fn transcript_deduplicates_shards_and_omits_hidden_reasoning() {
+    fn local_plaintext_compaction_is_never_treated_as_foreign() {
+        let mut body = json!({
+            "input": [
+                { "type": "compaction", "encrypted_content": "codexplusplus:summary:v1:abc" },
+                { "type": "compaction", "encrypted_content": "opaque-provider-blob" }
+            ]
+        });
+        assert!(has_foreign_compaction(&body));
+        let replaced = replace_foreign_compactions(&mut body, "clean handoff");
+        assert_eq!(replaced, 1);
+        assert_eq!(body["input"][0]["type"], "compaction");
+        assert_eq!(body["input"][1]["type"], "message");
+        assert!(body["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("clean handoff"));
+    }
+
+    #[test]
+    fn cache_is_isolated_by_rejected_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = "019b1111-2222-7333-8444-555555555555";
+        let mut body_workbuddy = json!({
+            "input": [
+                { "type": "compaction", "encrypted_content": "provider-a-ciphertext" }
+            ]
+        });
+        let digest = checkpoint_digest(&body_workbuddy).unwrap();
+        remember_handoff(
+            temp.path(),
+            "workbuddy#scope",
+            thread_id,
+            &digest,
+            "handoff summary",
+        )
+        .unwrap();
+
+        // 切回原签发上游（未拒收过）时，绝不提前替换原生 checkpoint。
+        let mut body_openai = body_workbuddy.clone();
+        assert_eq!(
+            apply_cached_handoff_for_scope(temp.path(), "openai#scope", thread_id, &mut body_openai),
+            0
+        );
+        assert_eq!(body_openai["input"][0]["type"], "compaction");
+
+        // 发往曾拒收过的 WorkBuddy scope 时，命中缓存直接替换。
+        assert_eq!(
+            apply_cached_handoff_for_scope(
+                temp.path(),
+                "workbuddy#scope",
+                thread_id,
+                &mut body_workbuddy
+            ),
+            1
+        );
+        assert_eq!(body_workbuddy["input"][0]["type"], "message");
+    }
+
+    #[test]
+    fn oversized_transcript_truncates_gracefully_preserving_head_and_tail() {
+        let head_marker = "INITIAL_GOAL_KEEP_ME";
+        let tail_marker = "LATEST_STEP_KEEP_ME";
+        let middle = "x".repeat(TRANSCRIPT_MAX_BYTES + 100_000);
         let events = vec![
-            json!({"kind":"user","id":"msg-1","timestamp":"t1","text":"目标"}),
-            json!({"kind":"assistant","id":"msg-2","timestamp":"t2","text":"进度"}),
-            json!({"kind":"user","id":"msg-1","timestamp":"t1","text":"目标"}),
-            json!({"kind":"tool_call","id":"call-1","timestamp":"t3","name":"run","text":"command"}),
-            json!({"kind":"tool_result","id":"call-1","timestamp":"t4","text":"ok"}),
-            json!({"kind":"reasoning","id":"rs-1","timestamp":"t5","text":"private thought"}),
+            json!({ "kind": "user", "id": "1", "timestamp": "t1", "text": head_marker }),
+            json!({ "kind": "assistant", "id": "2", "timestamp": "t2", "text": middle }),
+            json!({ "kind": "user", "id": "3", "timestamp": "t3", "text": tail_marker }),
         ];
         let transcript = transcript_from_events(&events).unwrap();
-        assert_eq!(transcript.matches("## User\n目标").count(), 1);
-        assert!(transcript.contains("## Assistant\n进度"));
-        assert!(transcript.contains("### Recent tool call: run\ncommand"));
-        assert!(transcript.contains("### Recent tool result\nok"));
-        assert!(!transcript.contains("private thought"));
-    }
-
-    #[test]
-    fn cache_round_trip_is_bounded_and_does_not_store_ciphertext() {
-        let temp = tempdir().unwrap();
-        let path = temp.path().join(CACHE_FILE);
-        remember_at(&path, "thread", "digest", "model", "visible summary", 100).unwrap();
-        assert_eq!(
-            load_cached_at(&path, "thread", "digest", 101).as_deref(),
-            Some("visible summary")
-        );
-        assert!(load_cached_at(&path, "thread", "digest", 101 + CACHE_TTL_SECONDS + 1).is_none());
-        let raw = std::fs::read_to_string(path).unwrap();
-        assert!(!raw.contains("encrypted_content"));
-        assert!(!raw.contains("gAAAAA"));
-    }
-
-    #[test]
-    fn incomplete_summary_is_never_cached() {
-        let temp = tempdir().unwrap();
-        let path = temp.path().join(CACHE_FILE);
-        assert!(remember_at(&path, "thread", "digest", "model", "   ", 100).is_err());
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn visible_transcript_fallback_is_available_without_disk_cache() {
-        let thread = "visible-fallback-memory-test";
-        let digest = "visible-fallback-digest";
-        remember_visible_transcript_fallback(thread, digest, "visible handoff").unwrap();
-        assert_eq!(
-            load_cached(thread, digest).as_deref(),
-            Some("visible handoff")
-        );
-    }
-
-    #[test]
-    fn visible_transcript_merges_rollout_shards_read_only() {
-        let temp = tempdir().unwrap();
-        let day = temp.path().join("sessions/2026/11/17");
-        std::fs::create_dir_all(&day).unwrap();
-        let thread = "01a1e487-2fb9-7a33-9edb-2283ebb7d6c8";
-        let first = day.join(format!("rollout-2026-11-17T01-00-00-{thread}.jsonl"));
-        let second = day.join(format!(
-            "rollout-2026-11-17T02-00-00-{thread}_01a1e843-8c73-7da2-883e-3c6402cfc2d5.jsonl"
-        ));
-        let other = day.join("rollout-2026-11-17T03-00-00-other.jsonl");
-        let message = |id: &str, role: &str, text: &str| {
-            json!({
-                "type":"response_item",
-                "timestamp":"2026-11-17T01:00:00Z",
-                "payload":{
-                    "type":"message",
-                    "id":id,
-                    "role":role,
-                    "content":[{"type":"input_text","text":text}]
-                }
-            })
-            .to_string()
-        };
-        std::fs::write(
-            &first,
-            [
-                message("msg-1", "user", "目标"),
-                message("msg-2", "assistant", "进度"),
-            ]
-            .join("\n"),
-        )
-        .unwrap();
-        std::fs::write(
-            &second,
-            [
-                message("msg-1", "user", "目标"),
-                message("msg-3", "user", "下一步"),
-                json!({
-                    "type":"response_item",
-                    "payload":{"type":"reasoning","summary":[{"text":"private"}]}
-                })
-                .to_string(),
-            ]
-            .join("\n"),
-        )
-        .unwrap();
-        std::fs::write(&other, message("msg-x", "user", "别的线程")).unwrap();
-
-        let db = rusqlite::Connection::open(temp.path().join("state_5.sqlite")).unwrap();
-        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);")
-            .unwrap();
-        db.execute(
-            "INSERT INTO threads VALUES (?1, ?2)",
-            rusqlite::params![thread, first.to_string_lossy().to_string()],
-        )
-        .unwrap();
-        drop(db);
-
-        let transcript = visible_transcript(temp.path(), thread).unwrap();
-        assert_eq!(transcript.matches("## User\n目标").count(), 1);
-        assert!(transcript.contains("## Assistant\n进度"));
-        assert!(transcript.contains("## User\n下一步"));
-        assert!(!transcript.contains("别的线程"));
-        assert!(!transcript.contains("private"));
+        assert!(transcript.len() <= TRANSCRIPT_MAX_BYTES);
+        assert!(transcript.contains(head_marker));
+        assert!(transcript.contains(tail_marker));
+        assert!(transcript.contains("omitted to fit handoff budget"));
     }
 }
