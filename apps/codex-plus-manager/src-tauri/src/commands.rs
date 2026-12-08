@@ -412,7 +412,11 @@ pub async fn claude_page_extension_enable(id: String, enabled: bool) -> CommandR
         Ok(Ok(list)) => {
             codex_plus_core::claude_localization::refresh_page_injection();
             ok(
-                if enabled { "扩展已启用，刷新 Claude 页面后生效。" } else { "扩展已停用，刷新 Claude 页面后生效。" },
+                if enabled {
+                    "扩展已启用，刷新 Claude 页面后生效。"
+                } else {
+                    "扩展已停用，刷新 Claude 页面后生效。"
+                },
                 json!({ "extensions": list, "pageStatus": codex_plus_core::claude_local_backend::page_status() }),
             )
         }
@@ -422,13 +426,21 @@ pub async fn claude_page_extension_enable(id: String, enabled: bool) -> CommandR
 }
 
 /// 新装的扩展默认启用；更新（同 id 换版本）保留原来的开关。
-fn enable_new_install(imported: &codex_plus_core::claude_local_backend::PageExtensionImported) -> anyhow::Result<String> {
+fn enable_new_install(
+    imported: &codex_plus_core::claude_local_backend::PageExtensionImported,
+) -> anyhow::Result<String> {
     let manifest = &imported.manifest;
     match &imported.replaced {
-        Some(old) => Ok(format!("「{}」已从 {old} 更新到 {}。", manifest.name, manifest.version)),
+        Some(old) => Ok(format!(
+            "「{}」已从 {old} 更新到 {}。",
+            manifest.name, manifest.version
+        )),
         None => {
             codex_plus_core::claude_local_backend::set_page_extension_enabled(&manifest.id, true)?;
-            Ok(format!("「{}」已安装并启用，刷新 Claude 页面后生效。", manifest.name))
+            Ok(format!(
+                "「{}」已安装并启用，刷新 Claude 页面后生效。",
+                manifest.name
+            ))
         }
     }
 }
@@ -436,7 +448,9 @@ fn enable_new_install(imported: &codex_plus_core::claude_local_backend::PageExte
 #[tauri::command]
 pub async fn claude_page_extension_import(path: String) -> CommandResult<Value> {
     match tauri::async_runtime::spawn_blocking(move || {
-        let imported = codex_plus_core::claude_local_backend::import_page_extension(std::path::Path::new(&path))?;
+        let imported = codex_plus_core::claude_local_backend::import_page_extension(
+            std::path::Path::new(&path),
+        )?;
         enable_new_install(&imported)
     })
     .await
@@ -449,9 +463,19 @@ pub async fn claude_page_extension_import(path: String) -> CommandResult<Value> 
 
 /// 保存一个装在 Claude 页面扩展目录里的拓展包（codexpp.json）的配置。
 #[tauri::command]
-pub async fn claude_page_extension_config(id: String, values: serde_json::Map<String, Value>) -> CommandResult<Value> {
-    match tauri::async_runtime::spawn_blocking(move || codex_plus_core::claude_local_backend::set_page_extension_config(&id, &values)).await {
-        Ok(Ok(_)) => ok("设置已保存，刷新 Claude 页面后生效。", page_extensions_payload()),
+pub async fn claude_page_extension_config(
+    id: String,
+    values: serde_json::Map<String, Value>,
+) -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_core::claude_local_backend::set_page_extension_config(&id, &values)
+    })
+    .await
+    {
+        Ok(Ok(_)) => ok(
+            "设置已保存，刷新 Claude 页面后生效。",
+            page_extensions_payload(),
+        ),
         Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
         Err(error) => failed(&format!("保存设置失败：{error}"), page_extensions_payload()),
     }
@@ -459,7 +483,11 @@ pub async fn claude_page_extension_config(id: String, values: serde_json::Map<St
 
 #[tauri::command]
 pub async fn claude_page_extension_remove(id: String) -> CommandResult<Value> {
-    match tauri::async_runtime::spawn_blocking(move || codex_plus_core::claude_local_backend::remove_page_extension(&id)).await {
+    match tauri::async_runtime::spawn_blocking(move || {
+        codex_plus_core::claude_local_backend::remove_page_extension(&id)
+    })
+    .await
+    {
         Ok(Ok(name)) => ok(&format!("「{name}」已删除。"), page_extensions_payload()),
         Ok(Err(error)) => failed(&format!("{error:#}"), page_extensions_payload()),
         Err(error) => failed(&format!("删除扩展失败：{error}"), page_extensions_payload()),
@@ -3540,7 +3568,10 @@ fn is_permission_selection_atom(key: &str) -> bool {
         .any(|prefix| key.starts_with(prefix))
 }
 
-fn seed_multi_instance_permission_selection(home: &Path, default_home: &Path) -> anyhow::Result<()> {
+fn seed_multi_instance_permission_selection(
+    home: &Path,
+    default_home: &Path,
+) -> anyhow::Result<()> {
     let Ok(main_bytes) = std::fs::read(default_home.join(".codex-global-state.json")) else {
         return Ok(());
     };
@@ -3611,7 +3642,8 @@ pub struct CodexMultiInstanceOptions {
     pub disable_windows_sandbox: bool,
 }
 
-const WINDOWS_SANDBOX_FEATURES: [&str; 2] = ["experimental_windows_sandbox", "windows_sandbox_service"];
+const WINDOWS_SANDBOX_FEATURES: [&str; 2] =
+    ["experimental_windows_sandbox", "windows_sandbox_service"];
 
 fn multi_instance_options_path(root: &Path) -> PathBuf {
     root.join("options.json")
@@ -3648,7 +3680,10 @@ fn write_multi_instance_sandbox_features(codex_home: &Path, disable: bool) -> an
                 changed = true;
             }
         }
-    } else if let Some(features) = doc.get_mut("features").and_then(toml_edit::Item::as_table_like_mut) {
+    } else if let Some(features) = doc
+        .get_mut("features")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
         for key in WINDOWS_SANDBOX_FEATURES {
             if features.get(key).and_then(toml_edit::Item::as_bool) == Some(false) {
                 features.remove(key);
@@ -3710,9 +3745,14 @@ pub fn set_codex_multi_instance_windows_sandbox(
             )
         })
         // 实例已经建过就立刻改它的 config.toml；没建过的等第一次启动时写。
-        .and_then(|_| write_multi_instance_sandbox_features(&root.join("codex-home"), request.disabled));
+        .and_then(|_| {
+            write_multi_instance_sandbox_features(&root.join("codex-home"), request.disabled)
+        });
     if let Err(error) = result {
-        return failed(&format!("保存多开实例的沙箱设置失败：{error}"), json!({ "instanceId": instance_id }));
+        return failed(
+            &format!("保存多开实例的沙箱设置失败：{error}"),
+            json!({ "instanceId": instance_id }),
+        );
     }
     let running = load_multi_instance_manifest(&root)
         .ok()
@@ -3860,7 +3900,8 @@ pub fn pause_auto_takeover_for_instance() -> CommandResult<crate::auto_takeover:
     }
 }
 
-type ClaudeAutoTakeoverResult = CommandResult<crate::claude_auto_takeover::ClaudeAutoTakeoverPayload>;
+type ClaudeAutoTakeoverResult =
+    CommandResult<crate::claude_auto_takeover::ClaudeAutoTakeoverPayload>;
 
 /// Claude 自动接管的几个命令都要探测进程（pgrep / ps），放到阻塞线程里跑，不占主线程。
 async fn claude_auto_takeover_command(
@@ -3888,7 +3929,11 @@ pub async fn load_claude_auto_takeover_state() -> ClaudeAutoTakeoverResult {
 #[tauri::command]
 pub async fn set_claude_auto_takeover(enabled: bool) -> ClaudeAutoTakeoverResult {
     claude_auto_takeover_command(
-        if enabled { "Claude 自动接管已开启。" } else { "Claude 自动接管已关闭。" },
+        if enabled {
+            "Claude 自动接管已开启。"
+        } else {
+            "Claude 自动接管已关闭。"
+        },
         move || crate::claude_auto_takeover::set_enabled(enabled),
     )
     .await
@@ -7300,7 +7345,9 @@ pub fn import_ccs_providers(
             }
         };
     if let Some(only) = &only {
-        source.providers.retain(|provider| only.contains(&provider.source_id));
+        source
+            .providers
+            .retain(|provider| only.contains(&provider.source_id));
     }
     let (imported, linked) = match codex_plus_core::ccs_import::import_providers_with_origins(
         &mut settings,
@@ -7336,11 +7383,12 @@ pub fn load_magpie_providers() -> CommandResult<MagpieProvidersPayload> {
     let path = codex_plus_core::magpie_import::default_providers_path();
     let settings = SettingsStore::default().load().unwrap_or_default();
     let imported = codex_plus_core::magpie_import::imported_ids(&settings, &path);
-    let gateway = codex_plus_core::magpie_import::gateway_provider().map(|gateway| MagpieGatewayEntry {
-        imported: imported.contains(&gateway.id),
-        source_id: gateway.id,
-        base_url: gateway.base_url,
-    });
+    let gateway =
+        codex_plus_core::magpie_import::gateway_provider().map(|gateway| MagpieGatewayEntry {
+            imported: imported.contains(&gateway.id),
+            source_id: gateway.id,
+            base_url: gateway.base_url,
+        });
     let payload = |providers| MagpieProvidersPayload {
         path: path.to_string_lossy().to_string(),
         found: path.is_file(),
@@ -7366,7 +7414,10 @@ pub fn load_magpie_providers() -> CommandResult<MagpieProvidersPayload> {
                 payload(entries),
             )
         }
-        Err(error) => failed(&format!("读取 Magpie 的供应商失败：{error:#}"), payload(Vec::new())),
+        Err(error) => failed(
+            &format!("读取 Magpie 的供应商失败：{error:#}"),
+            payload(Vec::new()),
+        ),
     }
 }
 
@@ -7401,7 +7452,9 @@ pub fn import_magpie_providers(ids: Vec<String>) -> CommandResult<SettingsPayloa
     match store.save(&settings) {
         Ok(()) => settings_payload(
             &if skipped > 0 {
-                format!("已从 Magpie 导入 {imported} 个供应商，{skipped} 个之前导入过；已有配置未覆盖。")
+                format!(
+                    "已从 Magpie 导入 {imported} 个供应商，{skipped} 个之前导入过；已有配置未覆盖。"
+                )
             } else {
                 format!("已从 Magpie 导入 {imported} 个供应商。")
             },
@@ -7439,9 +7492,15 @@ pub fn confirm_pending_provider_import(fingerprint: String) -> CommandResult<Set
             let message = match (confirmed.to_pool, result.imported) {
                 (true, true) => {
                     crate::gateway_commands::after_url_pool_import(result.profile_id.clone());
-                    format!("已加入网关共享供应商：{}，正在从上游获取模型。", result.profile_name)
+                    format!(
+                        "已加入网关共享供应商：{}，正在从上游获取模型。",
+                        result.profile_name
+                    )
                 }
-                (true, false) => format!("共享供应商里已有相同地址和 Key 的供应商：{}。", result.profile_name),
+                (true, false) => format!(
+                    "共享供应商里已有相同地址和 Key 的供应商：{}。",
+                    result.profile_name
+                ),
                 (false, true) => format!("已导入供应商配置：{}。", result.profile_name),
                 (false, false) => format!("供应商配置已存在：{}。", result.profile_name),
             };
@@ -7642,11 +7701,9 @@ pub async fn delete_local_session(
     match tauri::async_runtime::spawn_blocking(move || delete_local_session_blocking(request)).await
     {
         Ok(result) => result,
-        Err(error) => failed_delete_result(
-            format!("删除会话后台任务失败：{error}"),
-            session_id,
-            None,
-        ),
+        Err(error) => {
+            failed_delete_result(format!("删除会话后台任务失败：{error}"), session_id, None)
+        }
     }
 }
 
@@ -7794,10 +7851,7 @@ fn undo_delete_local_sessions_blocking(token: &str) -> CommandResult<DeleteResul
         "manager.undo_delete_local_sessions",
         json!({ "status": format!("{:?}", result.status), "message": result.message }),
     );
-    let undone = matches!(
-        result.status,
-        codex_plus_core::models::DeleteStatus::Undone
-    );
+    let undone = matches!(result.status, codex_plus_core::models::DeleteStatus::Undone);
     result.message = if undone {
         "已从备份恢复删除的会话。".to_string()
     } else {
@@ -7810,7 +7864,9 @@ fn undo_delete_local_sessions_blocking(token: &str) -> CommandResult<DeleteResul
     }
 }
 
-fn delete_local_session_blocking(request: DeleteLocalSessionRequest) -> CommandResult<DeleteResult> {
+fn delete_local_session_blocking(
+    request: DeleteLocalSessionRequest,
+) -> CommandResult<DeleteResult> {
     let session_id = request.session_id.trim();
     if session_id.is_empty() {
         return failed(
@@ -8040,8 +8096,9 @@ pub async fn preview_session_relocation(
                 SessionRelocationPreviewPayload {
                     plan,
                     target_exists: Path::new(session_relocation_target(&request)).is_dir(),
-                    codex_running: !codex_plus_core::watcher::find_session_index_cleanup_blocking_processes()
-                        .is_empty(),
+                    codex_running:
+                        !codex_plus_core::watcher::find_session_index_cleanup_blocking_processes()
+                            .is_empty(),
                 },
             ),
             Err(error) => failed(&format!("无法移动会话：{error:#}"), Default::default()),
@@ -8058,7 +8115,12 @@ pub async fn apply_session_relocation(
 ) -> CommandResult<codex_plus_data::SessionRelocationReport> {
     tauri::async_runtime::spawn_blocking(move || apply_session_relocation_blocking(request))
         .await
-        .unwrap_or_else(|error| failed(&format!("移动会话的后台任务失败：{error}"), Default::default()))
+        .unwrap_or_else(|error| {
+            failed(
+                &format!("移动会话的后台任务失败：{error}"),
+                Default::default(),
+            )
+        })
 }
 
 fn apply_session_relocation_blocking(
@@ -8066,7 +8128,10 @@ fn apply_session_relocation_blocking(
 ) -> CommandResult<codex_plus_data::SessionRelocationReport> {
     let running = codex_plus_core::watcher::find_session_index_cleanup_blocking_processes();
     if !running.is_empty() {
-        return failed("Codex 仍在运行，请完全退出 Codex 后再移动会话。", Default::default());
+        return failed(
+            "Codex 仍在运行，请完全退出 Codex 后再移动会话。",
+            Default::default(),
+        );
     }
     let target = session_relocation_target(&request);
     if !Path::new(target).is_dir() {
@@ -8094,10 +8159,16 @@ fn apply_session_relocation_blocking(
     }
     let mut message = format!("已把 {} 个会话改到新目录", report.moved);
     if report.rollouts_missing > 0 {
-        message.push_str(&format!("（其中 {} 个找不到会话文件，只更新了索引）", report.rollouts_missing));
+        message.push_str(&format!(
+            "（其中 {} 个找不到会话文件，只更新了索引）",
+            report.rollouts_missing
+        ));
     }
     if report.project_roots_updated > 0 {
-        message.push_str(&format!("，更新了 {} 处项目根路径", report.project_roots_updated));
+        message.push_str(&format!(
+            "，更新了 {} 处项目根路径",
+            report.project_roots_updated
+        ));
     }
     if let Some(backup) = &report.backup_dir {
         message.push_str(&format!("。改动前的记录已备份到 {backup}"));
@@ -8105,8 +8176,17 @@ fn apply_session_relocation_blocking(
     if report.failures.is_empty() {
         ok(&format!("{message}。"), report)
     } else {
-        let details = report.failures.iter().take(3).cloned().collect::<Vec<_>>().join("；");
-        failed(&format!("{message}；{} 项未完成：{details}", report.failures.len()), report)
+        let details = report
+            .failures
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("；");
+        failed(
+            &format!("{message}；{} 项未完成：{details}", report.failures.len()),
+            report,
+        )
     }
 }
 
@@ -9001,7 +9081,10 @@ pub async fn refresh_user_script_inventory() -> CommandResult<SettingsPayload> {
         .unwrap_or_else(default_debug_port);
     let manager = default_user_script_manager();
     // 装了新拓展、手改了清单之后界面都会重读一次清单：顺带把 Claude 页面的注入计划换成新的。
-    let _ = tauri::async_runtime::spawn_blocking(codex_plus_core::claude_localization::refresh_page_injection).await;
+    let _ = tauri::async_runtime::spawn_blocking(
+        codex_plus_core::claude_localization::refresh_page_injection,
+    )
+    .await;
     let (user_scripts, message) = match codex_plus_core::user_scripts::live_runtime_status(
         debug_port,
     )
@@ -9338,7 +9421,11 @@ pub async fn extension_manager_backend_call(
 /// `merge`：只覆盖给出的项、其余已存的值保留。拓展自己的面板调 `codexPlusManager.config.set(values)` 时用，
 /// 它常常只传改动的那一项；设置表单提交的是整份，照旧整份替换。
 #[tauri::command]
-pub fn set_extension_config(key: String, values: serde_json::Map<String, Value>, merge: Option<bool>) -> CommandResult<SettingsPayload> {
+pub fn set_extension_config(
+    key: String,
+    values: serde_json::Map<String, Value>,
+    merge: Option<bool>,
+) -> CommandResult<SettingsPayload> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         return failed("拓展 key 不能为空。", fallback_settings_payload());
@@ -9957,7 +10044,11 @@ pub async fn export_skill_bundle(
         let destination = std::path::PathBuf::from(path.trim());
         match default_skills_manager().export_skill_bundle(&skills, &groups, &destination) {
             Ok(outcome) if outcome.errors.is_empty() => ok(
-                &format!("已导出 {} 个 Skill：{}", outcome.exported.len(), destination.display()),
+                &format!(
+                    "已导出 {} 个 Skill：{}",
+                    outcome.exported.len(),
+                    destination.display()
+                ),
                 outcome,
             ),
             Ok(outcome) => failed(
@@ -9969,11 +10060,19 @@ pub async fn export_skill_bundle(
                 ),
                 outcome,
             ),
-            Err(error) => failed(&format!("导出 Skill 迁移包失败：{error:#}"), Default::default()),
+            Err(error) => failed(
+                &format!("导出 Skill 迁移包失败：{error:#}"),
+                Default::default(),
+            ),
         }
     })
     .await
-    .unwrap_or_else(|error| failed(&format!("导出 Skill 迁移包失败：{error}"), Default::default()))
+    .unwrap_or_else(|error| {
+        failed(
+            &format!("导出 Skill 迁移包失败：{error}"),
+            Default::default(),
+        )
+    })
 }
 
 #[derive(Serialize)]
@@ -9999,15 +10098,25 @@ pub async fn import_skill_bundle(path: String) -> CommandResult<SkillBundleImpor
                     bundle.existing.len()
                 );
                 if bundle.errors.is_empty() {
-                    ok(&format!("{summary}。"), SkillBundleImportPayload { skills, bundle })
+                    ok(
+                        &format!("{summary}。"),
+                        SkillBundleImportPayload { skills, bundle },
+                    )
                 } else {
-                    let message = format!("{summary}；{} 项失败：{}", bundle.errors.len(), bundle.errors.join("；"));
+                    let message = format!(
+                        "{summary}；{} 项失败：{}",
+                        bundle.errors.len(),
+                        bundle.errors.join("；")
+                    );
                     failed(&message, SkillBundleImportPayload { skills, bundle })
                 }
             }
             Err(error) => failed(
                 &format!("导入 Skill 迁移包失败：{error:#}"),
-                SkillBundleImportPayload { skills, bundle: Default::default() },
+                SkillBundleImportPayload {
+                    skills,
+                    bundle: Default::default(),
+                },
             ),
         }
     })
@@ -10616,9 +10725,21 @@ pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager
         let home = base.home_dir();
         let candidates = [
             ("dsh", home.join(".dsh"), home.join(".dsh").join("skills")),
-            ("opencode", home.join(".config").join("opencode"), home.join(".config").join("opencode").join("skills")),
-            ("cursor", home.join(".cursor"), home.join(".cursor").join("skills")),
-            ("windsurf", home.join(".codeium").join("windsurf"), home.join(".codeium").join("windsurf").join("skills")),
+            (
+                "opencode",
+                home.join(".config").join("opencode"),
+                home.join(".config").join("opencode").join("skills"),
+            ),
+            (
+                "cursor",
+                home.join(".cursor"),
+                home.join(".cursor").join("skills"),
+            ),
+            (
+                "windsurf",
+                home.join(".codeium").join("windsurf"),
+                home.join(".codeium").join("windsurf").join("skills"),
+            ),
         ];
         for (id, root, skills_dir) in candidates {
             if root.is_dir() {
@@ -10636,7 +10757,10 @@ pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager
     .with_agent_dirs(agent_dirs);
     let shared = std::env::var_os("CODEX_PLUS_SHARED_SKILLS_DIR")
         .map(std::path::PathBuf::from)
-        .or_else(|| codex_plus_core::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".agents").join("skills")));
+        .or_else(|| {
+            codex_plus_core::user_dirs::BaseDirs::new()
+                .map(|dirs| dirs.home_dir().join(".agents").join("skills"))
+        });
     match shared {
         Some(path) => manager.with_shared_skills_dir(path),
         None => manager,
@@ -11230,7 +11354,10 @@ pub fn load_relay_proxies(profile_ids: Vec<String>) -> CommandResult<Value> {
 /// 实时请求流：托盘「流量」页签和总览拓扑图的光点动画每秒轮询它。
 /// 只读日志末尾和进行中的请求，不补会话标题和费用，保持轻量。
 #[tauri::command]
-pub async fn load_request_flow(limit: Option<usize>, include_thread_titles: Option<bool>) -> CommandResult<Value> {
+pub async fn load_request_flow(
+    limit: Option<usize>,
+    include_thread_titles: Option<bool>,
+) -> CommandResult<Value> {
     let limit = limit.unwrap_or(30).clamp(1, 200);
     let result = tauri::async_runtime::spawn_blocking(move || {
         let entries = codex_plus_core::request_log::read_recent_request_logs(limit)?;
@@ -11288,7 +11415,16 @@ pub async fn load_request_logs(
     cursor: Option<codex_plus_core::request_log::RequestLogCursor>,
 ) -> CommandResult<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        load_request_logs_blocking(limit, since_ms, completed_date, agent, relay_id, relay_unknown, model, cursor)
+        load_request_logs_blocking(
+            limit,
+            since_ms,
+            completed_date,
+            agent,
+            relay_id,
+            relay_unknown,
+            model,
+            cursor,
+        )
     })
     .await
     .unwrap_or_else(|error| {
@@ -11378,10 +11514,7 @@ fn decorate_request_log_entries(
             {
                 object.insert("threadTitle".to_string(), json!(title));
             }
-            let pricing = codex_plus_core::gateway::usage::entry_pricing(entry, &gateway);
-            if entry.state.as_deref() != Some("running") {
-                value["pricing"] = json!(pricing);
-            }
+            attach_request_log_pricing(&mut value, entry, &gateway);
             if let Some(usage) = entry.usage.as_ref()
                 && let Some(object) = value.get_mut("usage").and_then(Value::as_object_mut)
             {
@@ -11397,6 +11530,23 @@ fn decorate_request_log_entries(
         .collect()
 }
 
+fn attach_request_log_pricing(
+    value: &mut Value,
+    entry: &codex_plus_core::request_log::RequestLogEntry,
+    gateway: &codex_plus_core::gateway::store::GatewaySettings,
+) {
+    if let Some(cost) = codex_plus_core::gateway::usage::entry_cost(entry, gateway)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("cost".to_string(), json!(cost));
+    }
+    if entry.state.as_deref() != Some("running") {
+        value["pricing"] = json!(codex_plus_core::gateway::usage::entry_pricing(
+            entry, gateway
+        ));
+    }
+}
+
 #[tauri::command]
 pub fn clear_request_logs() -> CommandResult<Value> {
     match codex_plus_core::request_log::clear_request_logs() {
@@ -11408,9 +11558,15 @@ pub fn clear_request_logs() -> CommandResult<Value> {
 #[tauri::command]
 pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
     if codex_plus_core::request_log::cancel_live_request(&id) {
-        ok("已发送取消信号，正在中断上游请求。", json!({ "id": id, "cancelled": true }))
+        ok(
+            "已发送取消信号，正在中断上游请求。",
+            json!({ "id": id, "cancelled": true }),
+        )
     } else {
-        failed("该请求已结束或不存在。", json!({ "id": id, "cancelled": false }))
+        failed(
+            "该请求已结束或不存在。",
+            json!({ "id": id, "cancelled": false }),
+        )
     }
 }
 
@@ -12086,16 +12242,20 @@ pub fn switch_relay_profile(
                 (None, None) => "供应商已切换。".to_string(),
             };
             // 切到官方登录 / 内置 OpenAI 供应商后本地账号用不了：退回「不登录」并说一声。
-            let (message, settings) = match codex_plus_core::chatgpt_compat_apply::fall_back_when_blocked(&home, &store) {
-                Ok(true) => {
-                    crate::gateway_commands::notify_settings_changed();
-                    (
-                        format!("{message}{}", codex_plus_core::chatgpt_compat_apply::FELL_BACK_NOTICE),
-                        store.load().unwrap_or(result.settings),
-                    )
-                }
-                _ => (message, result.settings),
-            };
+            let (message, settings) =
+                match codex_plus_core::chatgpt_compat_apply::fall_back_when_blocked(&home, &store) {
+                    Ok(true) => {
+                        crate::gateway_commands::notify_settings_changed();
+                        (
+                            format!(
+                                "{message}{}",
+                                codex_plus_core::chatgpt_compat_apply::FELL_BACK_NOTICE
+                            ),
+                            store.load().unwrap_or(result.settings),
+                        )
+                    }
+                    _ => (message, result.settings),
+                };
             ok(
                 &message,
                 relay_switch_payload(settings, status, result.backup_path),
@@ -14658,7 +14818,8 @@ fn default_helper_port() -> u16 {
 
 /// 查询主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml）状态（#3448）。
 #[tauri::command]
-pub fn get_full_access_lock_status() -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
+pub fn get_full_access_lock_status()
+-> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
     let path = codex_plus_core::requirements_lock::default_requirements_path();
     let state_dir = codex_plus_core::paths::default_app_state_dir();
     let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
@@ -14728,6 +14889,84 @@ mod tests {
         dictation.enabled = true;
         dictation.provider = DictationProvider::SenseVoice;
         assert!(!super::dictation_has_remote_setup(&dictation));
+    }
+
+    #[test]
+    fn request_log_prefers_actual_workbuddy_credits_over_currency_prices() {
+        use codex_plus_core::gateway::store::{GatewayProvider, GatewaySettings, ProviderPrice};
+        use codex_plus_core::request_log::{RequestLogEntry, RequestUsage};
+        use codex_plus_core::settings::RelayProfile;
+        use serde_json::json;
+
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "workbuddy-cn".into(),
+                name: "WorkBuddy 国内版".into(),
+                ..Default::default()
+            },
+            "",
+        );
+        provider.source = "workbuddy:cn".into();
+        provider.price = Some(ProviderPrice {
+            currency: "USD".into(),
+            input: 1.0,
+            cached_input: 0.1,
+            output: 2.0,
+            ..Default::default()
+        });
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(provider);
+
+        let entry = RequestLogEntry {
+            id: "request-1".into(),
+            timestamp_ms: 1,
+            started_at_ms: 1,
+            duration_ms: 1,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            status_code: 200,
+            success: true,
+            stream: false,
+            model: "deepseek-v4.1-flash".into(),
+            thread_id: None,
+            upstream_model: "deepseek-v4.1-flash".into(),
+            relay_id: "workbuddy-cn".into(),
+            relay_name: "WorkBuddy 国内版".into(),
+            wire_api: "responses".into(),
+            attempts: 1,
+            auto_retries: 0,
+            retry_reasons: Vec::new(),
+            attempt_details: Vec::new(),
+            state: None,
+            first_token_ms: None,
+            upstream_started_at_ms: None,
+            estimated_output_tokens: None,
+            phase: None,
+            error: None,
+            stream_outcome: None,
+            usage: Some(RequestUsage {
+                input_tokens: 10,
+                output_tokens: 2,
+                workbuddy_credits: Some(1.25),
+                ..Default::default()
+            }),
+            context_summary: None,
+            route: None,
+            cache_hit_ratio: None,
+            final_response_evidence: None,
+            final_response_id: None,
+            agent: Some("codex".into()),
+        };
+        let mut value = json!({});
+        super::attach_request_log_pricing(&mut value, &entry, &gateway);
+
+        assert_eq!(value["cost"]["currency"], "积分");
+        assert_eq!(value["cost"]["amount"], 1.25);
+        assert_eq!(
+            value["pricing"]["actualMeters"][0]["meterId"],
+            "workbuddy:cn"
+        );
+        assert!(value["pricing"].get("estimate").is_none());
     }
 
     #[test]
@@ -17005,7 +17244,12 @@ base_url = "https://example.invalid/v1"
             db_path: Some(db.to_string_lossy().to_string()),
         };
         let deleted = delete_local_sessions_blocking(DeleteLocalSessionsRequest {
-            sessions: vec![request("b1"), request("b2"), request("b1"), request("missing")],
+            sessions: vec![
+                request("b1"),
+                request("b2"),
+                request("b1"),
+                request("missing"),
+            ],
         });
         let after_delete = (thread_count(&db, "b1"), thread_count(&db, "b2"));
         let undone = deleted
@@ -19501,12 +19745,21 @@ model_reasoning_effort = "high"
 
         seed_multi_instance_permission_selection(instance.path(), main.path()).unwrap();
         let read = || -> Value {
-            serde_json::from_slice(&std::fs::read(instance.path().join(".codex-global-state.json")).unwrap()).unwrap()
+            serde_json::from_slice(
+                &std::fs::read(instance.path().join(".codex-global-state.json")).unwrap(),
+            )
+            .unwrap()
         };
         let state = read();
         // 同一身份照搬；纯 API 实例的未登录身份也拿到主实例的选择（#3259）。
-        for owner in ["electron-owner-atoms:acct", "electron-owner-atoms:signed-out"] {
-            assert_eq!(state[owner]["permission-selection-by-host-id:local"]["kind"], "full-access", "{owner}");
+        for owner in [
+            "electron-owner-atoms:acct",
+            "electron-owner-atoms:signed-out",
+        ] {
+            assert_eq!(
+                state[owner]["permission-selection-by-host-id:local"]["kind"], "full-access",
+                "{owner}"
+            );
             assert!(state[owner].get("unrelated").is_none());
         }
 
@@ -19514,7 +19767,11 @@ model_reasoning_effort = "high"
         let mut changed = state.clone();
         changed["electron-owner-atoms:signed-out"]["permission-selection-by-host-id:local"] =
             json!({ "kind": "agent-mode", "agentMode": "guardian-approvals" });
-        std::fs::write(instance.path().join(".codex-global-state.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
+        std::fs::write(
+            instance.path().join(".codex-global-state.json"),
+            serde_json::to_vec(&changed).unwrap(),
+        )
+        .unwrap();
         seed_multi_instance_permission_selection(instance.path(), main.path()).unwrap();
         assert_eq!(
             read()["electron-owner-atoms:signed-out"]["permission-selection-by-host-id:local"]["kind"],
@@ -19526,12 +19783,25 @@ model_reasoning_effort = "high"
     fn multi_instance_windows_sandbox_toggle_writes_and_clears_feature_flags() {
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join("config.toml");
-        std::fs::write(&config, "model = \"gpt-5.5\"\n\n[features]\nmemories = true\n").unwrap();
+        std::fs::write(
+            &config,
+            "model = \"gpt-5.5\"\n\n[features]\nmemories = true\n",
+        )
+        .unwrap();
 
         write_multi_instance_sandbox_features(home.path(), true).unwrap();
-        let doc = std::fs::read_to_string(&config).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
-        assert_eq!(doc["features"]["experimental_windows_sandbox"].as_bool(), Some(false));
-        assert_eq!(doc["features"]["windows_sandbox_service"].as_bool(), Some(false));
+        let doc = std::fs::read_to_string(&config)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            doc["features"]["experimental_windows_sandbox"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            doc["features"]["windows_sandbox_service"].as_bool(),
+            Some(false)
+        );
         assert_eq!(doc["features"]["memories"].as_bool(), Some(true));
         assert_eq!(doc["model"].as_str(), Some("gpt-5.5"));
 

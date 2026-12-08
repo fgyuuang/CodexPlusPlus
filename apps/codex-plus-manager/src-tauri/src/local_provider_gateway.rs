@@ -178,6 +178,20 @@ fn validate_lane_usage(usage: &Value, realm: &str) -> anyhow::Result<()> {
         usage.pointer("/key/realm").and_then(Value::as_str) == Some(realm),
         "请选择此版本专用的 WorkBuddy 调用 Key，不能用另一版本或不限版本的 Key"
     );
+    if usage
+        .pointer("/account_pool/pool_available")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        anyhow::bail!(
+            "WorkBuddy {}账号池当前没有可用账号，请先在 Manager 登录、解封或稍后重试",
+            if realm == "cn" {
+                "国内版"
+            } else {
+                "国际版"
+            }
+        );
+    }
     Ok(())
 }
 
@@ -186,7 +200,7 @@ pub(crate) async fn validate_workbuddy_key(
     key: &str,
     realm: &str,
 ) -> anyhow::Result<()> {
-    let usage = get_json(&workbuddy_url(base)?, key.trim(), "usage").await?;
+    let usage = get_json(&workbuddy_url(base)?, key.trim(), "usage?codexpp=1").await?;
     validate_lane_usage(&usage, realm)
 }
 
@@ -481,11 +495,28 @@ mod tests {
 
     #[test]
     fn workbuddy_lane_rejects_unscoped_and_other_realm_keys_and_models() {
-        let usage = |realm| json!({"object":"key.usage","key":{"realm":realm}});
+        let usage = |realm| {
+            json!({
+                "object": "key.usage",
+                "key": {"realm": realm},
+                "account_pool": {"pool_available": true}
+            })
+        };
         assert!(validate_lane_usage(&usage("cn"), "cn").is_ok());
         assert!(validate_lane_usage(&usage("global"), "global").is_ok());
         assert!(validate_lane_usage(&usage("global"), "cn").is_err());
         assert!(validate_lane_usage(&usage(""), "global").is_err());
+        let unavailable = json!({
+            "object": "key.usage",
+            "key": {"realm": "cn"},
+            "account_pool": {"pool_available": false}
+        });
+        assert!(
+            validate_lane_usage(&unavailable, "cn")
+                .unwrap_err()
+                .to_string()
+                .contains("没有可用账号")
+        );
         assert!(lane_model("cn:example", "cn"));
         assert!(lane_model("example", "cn"));
         assert!(!lane_model("example", "global"));

@@ -12,7 +12,7 @@ use chrono::Timelike;
 use serde::{Deserialize, Serialize};
 use time::{Date, Duration, format_description::well_known::Iso8601};
 
-use crate::gateway::balance::has_workbuddy_usage;
+use crate::gateway::balance::{has_workbuddy_usage, workbuddy_realm};
 use crate::gateway::store::{GatewaySettings, ProviderPrice};
 use crate::request_log::{FINAL_RESPONSE_EVIDENCE_V1, RequestLogEntry};
 
@@ -162,14 +162,18 @@ impl UsageStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut file = self.load()?;
         if let Some(hour) = hour {
-            let counts = file.hourly
+            let counts = file
+                .hourly
                 .entry(day.to_string())
                 .or_default()
                 .entry(hour)
                 .or_default();
             // Hour buckets have no supplier identity, including buckets saved by older builds.
             counts.workbuddy_credits = None;
-            counts.add(&UsageCounts { workbuddy_credits: None, ..row.counts });
+            counts.add(&UsageCounts {
+                workbuddy_credits: None,
+                ..row.counts
+            });
             while file.hourly.len() > 2 {
                 file.hourly.pop_first();
             }
@@ -249,7 +253,10 @@ impl UsageStore {
                     .flatten()
                     .map(|(&hour, &counts)| UsageHour {
                         hour,
-                        counts: UsageCounts { workbuddy_credits: None, ..counts },
+                        counts: UsageCounts {
+                            workbuddy_credits: None,
+                            ..counts
+                        },
                     })
                     .collect(),
             );
@@ -283,10 +290,11 @@ impl UsageStore {
             for row in rows {
                 counts.add(&row.counts);
                 summary.totals.add(&row.counts);
+                let provider = gateway.provider(&row.provider_id);
                 // 供应商现价、存档价都拿不到时才考虑公开价格表（models.dev，美元）兜底：
                 // 仅限已删除（退出/移除）且没有任何价格存档的供应商，用户刻意不配价的
                 // 在用供应商不兜底，避免被强行按美元公开价计费，也无法通过清空单价关闭估算（#3464）。
-                let price = match gateway.provider(&row.provider_id) {
+                let price = match provider {
                     _ if row.counts.workbuddy_credits.is_some() => None,
                     Some(provider) if has_workbuddy_usage(&provider.source) => None,
                     Some(provider) => provider.price_for(&row.model).cloned(),
@@ -305,7 +313,8 @@ impl UsageStore {
                                 .clone()
                         }),
                 };
-                let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
+                let effective_price =
+                    price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
                 let price = effective_price.as_ref();
                 add_group(
                     &mut summary.by_agent,
@@ -334,6 +343,15 @@ impl UsageStore {
                 if date.is_none() {
                     continue;
                 }
+                let credit_meter_id = workbuddy_meter_id(
+                    provider.map(|provider| provider.source.as_str()),
+                    &row.model,
+                );
+                let scoped_workbuddy_credits = row.scoped_workbuddy_credits.or_else(|| {
+                    row.counts
+                        .workbuddy_credits
+                        .filter(|_| credit_meter_id.is_some())
+                });
                 summary.daily_routes.push(UsageRouteDay {
                     date: day.clone(),
                     agent: row.agent.clone(),
@@ -341,10 +359,8 @@ impl UsageStore {
                     provider: row.provider.clone(),
                     model: row.model.clone(),
                     counts: row.counts,
-                    credit_meter_id: row
-                        .scoped_workbuddy_credits
-                        .and_then(|_| workbuddy_meter_id(&row.model)),
-                    scoped_workbuddy_credits: row.scoped_workbuddy_credits,
+                    credit_meter_id,
+                    scoped_workbuddy_credits,
                 });
             }
             if let Some(date) = date {
@@ -444,27 +460,46 @@ pub fn entry_cost(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Option<
     entry_pricing(entry, gateway).estimate
 }
 
-fn workbuddy_meter_id(model: &str) -> Option<&'static str> {
-    let (realm, name) = model.split_once(':')?;
-    if name.is_empty() {
-        return None;
+fn workbuddy_meter_id(source: Option<&str>, model: &str) -> Option<&'static str> {
+    if let Some(realm) = source.and_then(workbuddy_realm) {
+        return match realm {
+            "cn" => Some("workbuddy:cn"),
+            "global" => Some("workbuddy:global"),
+            _ => None,
+        };
     }
-    match realm {
-        "cn" => Some("workbuddy:cn"),
-        "global" => Some("workbuddy:global"),
-        _ => None,
+    let model = model.trim();
+    if let Some((realm, name)) = model.split_once(':') {
+        if name.is_empty() {
+            return None;
+        }
+        return match realm {
+            "cn" => Some("workbuddy:cn"),
+            "global" => Some("workbuddy:global"),
+            _ => None,
+        };
+    }
+    // 旧版 WorkBuddy 供应商使用不带前缀的国内模型 ID。
+    if matches!(source, Some("workbuddy" | "codex:managed-workbuddy")) && !model.is_empty() {
+        Some("workbuddy:cn")
+    } else {
+        None
     }
 }
 
 pub fn entry_pricing(entry: &RequestLogEntry, gateway: &GatewaySettings) -> RequestUsagePricing {
     let mut pricing = RequestUsagePricing::default();
     let usage = entry.usage.as_ref();
+    let provider = gateway.provider(&entry.relay_id);
+    let provider_source = provider.map(|provider| provider.source.as_str());
+    let workbuddy = provider.is_some_and(|provider| has_workbuddy_usage(&provider.source));
     if let Some(amount) = usage
         .and_then(|usage| usage.workbuddy_credits)
         .filter(|amount| amount.is_finite() && *amount >= 0.0)
     {
         pricing.actual_meters.push(ActualUsageMeter {
-            meter_id: workbuddy_meter_id(&entry.upstream_model).unwrap_or("workbuddy:unclassified"),
+            meter_id: workbuddy_meter_id(provider_source, &entry.upstream_model)
+                .unwrap_or("workbuddy:unclassified"),
             unit: "credits",
             amount,
             source: "upstream-terminal-report",
@@ -472,13 +507,14 @@ pub fn entry_pricing(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Requ
     }
 
     let model = entry.upstream_model.trim();
-    let provider = gateway.provider(&entry.relay_id);
-    let price = if model.is_empty() {
+    let price = if workbuddy || model.is_empty() {
         None
     } else {
         match provider {
             Some(provider) => provider.price_for(model),
-            None if pricing.actual_meters.is_empty() => gateway.forgotten_price_for(&entry.relay_id, model),
+            None if pricing.actual_meters.is_empty() => {
+                gateway.forgotten_price_for(&entry.relay_id, model)
+            }
             None => None,
         }
     };
@@ -503,6 +539,10 @@ pub fn entry_pricing(entry: &RequestLogEntry, gateway: &GatewaySettings) -> Requ
     }
 
     if entry.state.as_deref() == Some("running") || entry.is_image() || !entry.success {
+        pricing.estimate_status = EstimateStatus::NotApplicable;
+        return pricing;
+    }
+    if workbuddy {
         pricing.estimate_status = EstimateStatus::NotApplicable;
         return pricing;
     }
@@ -766,7 +806,7 @@ pub fn record_entry_in(store: &UsageStore, entry: &RequestLogEntry) -> anyhow::R
             workbuddy_credits: usage.workbuddy_credits,
             token_metered_calls: Some(u64::from(entry.usage.is_some())),
         },
-        scoped_workbuddy_credits: workbuddy_meter_id(&entry.upstream_model)
+        scoped_workbuddy_credits: workbuddy_meter_id(None, &entry.upstream_model)
             .and(usage.workbuddy_credits),
         extra: Default::default(),
     };
@@ -897,7 +937,11 @@ mod tests {
     fn costs_survive_provider_deletion_via_forgotten_prices() {
         let temp = tempfile::tempdir().unwrap();
         let store = UsageStore::at(temp.path().join("usage.json"));
-        record_entry_in(&store, &entry(Some("claude"), "ds", 1_000_000, 200_000, 400_000)).unwrap();
+        record_entry_in(
+            &store,
+            &entry(Some("claude"), "ds", 1_000_000, 200_000, 400_000),
+        )
+        .unwrap();
 
         let day = local_day(1_790_000_000_000);
         let mut gateway = GatewaySettings::default();
@@ -923,13 +967,21 @@ mod tests {
         // 供应商被删（如账号退出登录）后，旧记录仍按存档的原价估算费用。
         assert!(super::super::apply::forget_provider_in(&mut gateway, "ds"));
         assert!(gateway.provider("ds").is_none());
-        assert!(gateway.forgotten_price_for("ds", "deepseek-v4-pro").is_some());
+        assert!(
+            gateway
+                .forgotten_price_for("ds", "deepseek-v4-pro")
+                .is_some()
+        );
         let summary = store.summary(&day, Some(7), &gateway).unwrap();
         assert_eq!(summary.costs.len(), 1);
         assert_eq!(summary.costs[0].currency, "CNY");
         assert!((summary.costs[0].amount - 3.0).abs() < 1e-9);
         // 没存档的供应商（没填过价格）照旧没有费用。
-        assert!(gateway.forgotten_price_for("codex-relay", "gpt-6.1-sol").is_none());
+        assert!(
+            gateway
+                .forgotten_price_for("codex-relay", "gpt-6.1-sol")
+                .is_none()
+        );
     }
 
     #[test]
@@ -941,7 +993,13 @@ mod tests {
         let day = local_day(1_790_000_000_000);
         // 旧版（2.9.5 之前）就退出登录的账号：供应商不在了，也没有价格存档。
         let gateway = GatewaySettings::default();
-        assert!(store.summary(&day, Some(7), &gateway).unwrap().costs.is_empty());
+        assert!(
+            store
+                .summary(&day, Some(7), &gateway)
+                .unwrap()
+                .costs
+                .is_empty()
+        );
 
         // 传入公开价格表后按 models.dev 的美元价兜底估算。
         let catalog = crate::model_pricing::PriceCatalog::parse(
@@ -1047,7 +1105,10 @@ mod tests {
         });
         gateway.providers.clear();
         gateway.providers.push(provider);
-        assert!(super::super::apply::forget_provider_in(&mut gateway, "relay"));
+        assert!(super::super::apply::forget_provider_in(
+            &mut gateway,
+            "relay"
+        ));
         assert!(gateway.provider("relay").is_none());
         let summary = store
             .summary_with_catalog(&day, Some(7), &gateway, Some(&catalog))
@@ -1125,7 +1186,11 @@ mod tests {
         let mut file = UsageFile::default();
         file.hourly.entry(day.to_string()).or_default().insert(
             9,
-            UsageCounts { calls: 1, workbuddy_credits: Some(123.0), ..UsageCounts::default() },
+            UsageCounts {
+                calls: 1,
+                workbuddy_credits: Some(123.0),
+                ..UsageCounts::default()
+            },
         );
         store.save(&file).unwrap();
         for (provider, credits) in [("relay-a", 0.0), ("relay-b", 1.25)] {
@@ -1137,11 +1202,30 @@ mod tests {
         let gateway = GatewaySettings::default();
         for date in [day, &current_day] {
             let summary = store.summary(date, Some(1), &gateway).unwrap();
-            assert!(summary.hours.unwrap().iter().all(|hour| hour.counts.workbuddy_credits.is_none()));
+            assert!(
+                summary
+                    .hours
+                    .unwrap()
+                    .iter()
+                    .all(|hour| hour.counts.workbuddy_credits.is_none())
+            );
         }
         let summary = store.summary(&current_day, Some(1), &gateway).unwrap();
-        assert_eq!(summary.hours.unwrap().iter().map(|hour| hour.counts.input_tokens).sum::<u64>(), 20);
-        assert!(summary.by_provider.iter().any(|row| row.key == "relay-b" && row.counts.workbuddy_credits == Some(1.25)));
+        assert_eq!(
+            summary
+                .hours
+                .unwrap()
+                .iter()
+                .map(|hour| hour.counts.input_tokens)
+                .sum::<u64>(),
+            20
+        );
+        assert!(
+            summary
+                .by_provider
+                .iter()
+                .any(|row| row.key == "relay-b" && row.counts.workbuddy_credits == Some(1.25))
+        );
     }
 
     #[test]
@@ -1212,6 +1296,47 @@ mod tests {
         assert_eq!(scoped_lane.credit_meter_id, Some("workbuddy:global"));
         assert_eq!(scoped_lane.scoped_workbuddy_credits, Some(0.375));
         assert_eq!(scoped_lane.counts.workbuddy_credits, Some(8.375));
+    }
+
+    #[test]
+    fn workbuddy_domestic_credits_follow_the_provider_realm() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("usage.json"));
+        let mut gateway = GatewaySettings::default();
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "workbuddy-cn".into(),
+                name: "WorkBuddy 国内版".into(),
+                ..Default::default()
+            },
+            "",
+        );
+        provider.source = "workbuddy:cn".into();
+        gateway.providers.push(provider);
+
+        let mut request = entry(Some("codex"), "workbuddy-cn", 12, 3, 0);
+        request.upstream_model = "deepseek-v4.1-flash".into();
+        request.usage.as_mut().unwrap().workbuddy_credits = Some(1.5);
+
+        let pricing = entry_pricing(&request, &gateway);
+        assert_eq!(pricing.actual_meters[0].meter_id, "workbuddy:cn");
+        assert_eq!(pricing.actual_meters[0].amount, 1.5);
+        assert_eq!(pricing.estimate_status, EstimateStatus::NotApplicable);
+        assert!(pricing.estimate.is_none());
+        assert_eq!(entry_cost(&request, &gateway).unwrap().currency, "积分");
+
+        record_entry_in(&store, &request).unwrap();
+        let day = local_day(request.timestamp_ms);
+        let summary = store.summary(&day, None, &gateway).unwrap();
+        let route = summary
+            .daily_routes
+            .iter()
+            .find(|route| route.provider_id == "workbuddy-cn")
+            .unwrap();
+        assert_eq!(route.credit_meter_id, Some("workbuddy:cn"));
+        assert_eq!(route.scoped_workbuddy_credits, Some(1.5));
+        assert_eq!(summary.totals.workbuddy_credits, Some(1.5));
+        assert!(summary.costs.is_empty());
     }
 
     #[test]
@@ -1359,17 +1484,13 @@ mod tests {
         let mut actual = entry(Some("claude"), "ds", 0, 0, 0);
         actual.upstream_model = "global:deepseek-v4-pro".to_string();
         actual.usage.as_mut().unwrap().workbuddy_credits = Some(0.0);
-        let priced = entry_pricing(&actual, &gateway);
+        let mut workbuddy_gateway = gateway.clone();
+        workbuddy_gateway.providers[0].source = "workbuddy:global".to_string();
+        let priced = entry_pricing(&actual, &workbuddy_gateway);
         assert_eq!(priced.actual_meters[0].meter_id, "workbuddy:global");
         assert_eq!(priced.actual_meters[0].amount, 0.0);
-        assert_eq!(priced.estimate_status, EstimateStatus::Available);
-        assert_eq!(
-            priced.estimate,
-            Some(UsageCost {
-                currency: "CNY".into(),
-                amount: 0.0
-            })
-        );
+        assert_eq!(priced.estimate_status, EstimateStatus::NotApplicable);
+        assert!(priced.estimate.is_none());
 
         actual.model = "global:deepseek-v4-pro".to_string();
         actual.upstream_model.clear();
