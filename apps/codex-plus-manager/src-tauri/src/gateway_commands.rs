@@ -1863,39 +1863,43 @@ pub async fn create_gateway_workbuddy_lane(
 #[tauri::command]
 pub async fn update_gateway_provider(
     id: String,
-    input: ProviderInput,
+    mut input: ProviderInput,
 ) -> CommandResult<Option<GatewayPayload>> {
+    // WorkBuddy 独立线路的 Key 要联网校验，留在异步上下文；写设置和重写 Agent 配置放到阻塞线程池。
+    if let Err(error) = prepare_provider_input(&id, &mut input).await {
+        return respond("供应商已保存。", "保存供应商失败", Err::<(), _>(error));
+    }
     run_provider_save(move || update_gateway_provider_blocking(id, input)).await
+}
+
+async fn prepare_provider_input(id: &str, input: &mut ProviderInput) -> anyhow::Result<()> {
+    let gateway = GatewayStore::default().load()?;
+    if let Some(provider) = gateway.provider(id)
+        && let Some(realm) = codex_plus_core::gateway::balance::workbuddy_realm(&provider.source)
+    {
+        input.base_url = crate::local_provider_gateway::workbuddy_url(&input.base_url)?;
+        anyhow::ensure!(
+            input.protocol == RelayProtocol::Responses,
+            "WorkBuddy 独立线路使用 Responses 协议"
+        );
+        anyhow::ensure!(
+            input.base_url == provider.relay.base_url,
+            "请保留此线路的服务地址；更换地址需重新接入"
+        );
+        for key in input.keys.iter().filter(|value| !value.trim().is_empty()) {
+            crate::local_provider_gateway::validate_workbuddy_key(&input.base_url, key, realm)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 fn update_gateway_provider_blocking(
     id: String,
-    mut input: ProviderInput,
+    input: ProviderInput,
 ) -> CommandResult<Option<GatewayPayload>> {
     let store = GatewayStore::default();
-    let result = async {
-        let gateway = store.load()?;
-        if let Some(provider) = gateway.provider(&id)
-            && let Some(realm) =
-                codex_plus_core::gateway::balance::workbuddy_realm(&provider.source)
-        {
-            input.base_url = crate::local_provider_gateway::workbuddy_url(&input.base_url)?;
-            anyhow::ensure!(
-                input.protocol == RelayProtocol::Responses,
-                "WorkBuddy 独立线路使用 Responses 协议"
-            );
-            anyhow::ensure!(
-                input.base_url == provider.relay.base_url,
-                "请保留此线路的服务地址；更换地址需重新接入"
-            );
-            for key in input.keys.iter().filter(|value| !value.trim().is_empty()) {
-                crate::local_provider_gateway::validate_workbuddy_key(&input.base_url, key, realm)
-                    .await?;
-            }
-        }
-        refresh_agents(apply::update_provider(&store, &id, &input))
-    }
-    .await;
+    let result = refresh_agents(apply::update_provider(&store, &id, &input));
     // 表单里可能改了模型列表：新模型按公开价格表补价格。
     if result.is_ok() {
         autofill_prices(Some(id));
@@ -4672,7 +4676,6 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 arg(&args, "skipAgents")?,
                 arg(&args, "owner")?,
             )),
-            "update_gateway_provider" => to_value(update_gateway_provider_blocking(arg(&args, "id")?, arg(&args, "input")?)),
             "save_gateway_provider_windows" => to_value(save_gateway_provider_windows_blocking(
                 arg(&args, "id")?, arg(&args, "windows")?, arg(&args, "fallback")?, None,
             )),
