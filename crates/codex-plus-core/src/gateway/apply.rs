@@ -3189,6 +3189,16 @@ pub fn restore_all_for_exit(
 /// 共享供应商或路由组变化后重写开着的 Agent 配置：Grok 的模型列表、Claude 的默认模型随池更新。
 /// 不碰恢复现场；某个 Agent 写失败时继续写其它的，最后返回第一个错误。
 /// 已被别的工具接管的 Agent 不重写（界面提示漂移，由用户决定要不要重新接入）。
+pub fn hold_agent_config_lock_for_hang_repro(duration: std::time::Duration) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        ready_tx.send(()).unwrap();
+        std::thread::sleep(duration);
+    });
+    ready_rx.recv().unwrap();
+}
+
 pub fn refresh_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let gateway = ctx.gateway.load()?;

@@ -233,6 +233,29 @@ fn register_codex_bridge_routes() {
 }
 
 pub fn run() {
+    if std::env::var_os("CODEX_PLUS_SAVE_HANG_FIXTURE").is_some() {
+        tauri::Builder::default()
+            .invoke_handler(tauri::generate_handler![
+                gateway_commands::repro_sync_save,
+                gateway_commands::repro_hold_lock,
+                gateway_commands::apply_gateway_provider_models_sync,
+                gateway_commands::save_gateway_provider_models,
+            ])
+            .setup(|app| {
+                tauri::WebviewWindowBuilder::new(
+                    app,
+                    "main",
+                    tauri::WebviewUrl::App("index.html".into()),
+                )
+                .title("Codex++ provider save fixture")
+                .inner_size(1100.0, 760.0)
+                .build()?;
+                Ok(())
+            })
+            .run(tauri::generate_context!())
+            .expect("run provider save fixture");
+        return;
+    }
     install_panic_logger();
     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
         "manager.start",

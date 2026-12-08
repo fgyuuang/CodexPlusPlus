@@ -931,6 +931,32 @@ async fn run_provider_save(
     }
 }
 
+#[cfg(test)]
+mod provider_save_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_provider_save_leaves_runtime_responsive() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let mut save = std::pin::pin!(run_provider_save(move || {
+            started_tx.send(()).unwrap();
+            finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            ok("saved", None)
+        }));
+
+        tokio::select! {
+            result = &mut save => panic!("Save completed before the runtime released it: {}", result.status),
+            started = started_rx => started.unwrap(),
+        }
+        finish_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), save).await.unwrap();
+        assert_eq!(result.status, "ok");
+        assert_eq!(result.message, "saved");
+    }
+}
+
 /// Codex 直连供应商改了（保存设置后调用）：引用它们的共享供应商读取时就是现值，路由不用管；
 /// 开着的 Agent 配置里写着模型列表，在后台重写一遍，不拖慢保存。
 pub(crate) fn refresh_after_codex_profiles_changed() {
@@ -2143,8 +2169,31 @@ pub async fn apply_gateway_provider_models_sync(
     remove: Vec<String>,
     add: Vec<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    run_provider_save(move || {
+    run_provider_save(move || apply_provider_models_for_repro(id, remove, add)).await
+}
+
+#[tauri::command]
+pub fn repro_sync_save(
+    id: String,
+    remove: Vec<String>,
+    add: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    apply_provider_models_for_repro(id, remove, add)
+}
+
+#[tauri::command]
+pub fn repro_hold_lock(delay_ms: u64) {
+    apply::hold_agent_config_lock_for_hang_repro(std::time::Duration::from_millis(delay_ms));
+}
+
+fn apply_provider_models_for_repro(
+    id: String,
+    remove: Vec<String>,
+    add: Vec<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+        let write = std::time::Instant::now();
         let result = model_sync::apply_upstream_sync(&GatewayStore::default(), &id, &remove, &add);
+        let write_ms = write.elapsed().as_millis();
         let message = match &result {
             Ok((_, changes)) => sync_models_message(changes),
             Err(_) => String::new(),
@@ -2152,13 +2201,24 @@ pub async fn apply_gateway_provider_models_sync(
         let added = result
             .as_ref()
             .is_ok_and(|(_, changes)| !changes.added.is_empty());
+        let refresh = std::time::Instant::now();
         let result = refresh_agents(result);
+        let refresh_ms = refresh.elapsed().as_millis();
         if added {
             autofill_prices(Some(id));
         }
-        respond(&message, "从上游同步模型失败", result)
-    })
-    .await
+        let payload = std::time::Instant::now();
+        let response = respond(&message, "从上游同步模型失败", result);
+        if let Some(root) = std::env::var_os("CODEX_PLUS_SAVE_HANG_FIXTURE") {
+            use std::io::Write;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::path::PathBuf::from(root).join("timing.jsonl"))
+                .unwrap();
+            writeln!(log, r#"{{"write_ms":{write_ms},"agent_refresh_ms":{refresh_ms},"response_ms":{}}}"#, payload.elapsed().as_millis()).unwrap();
+        }
+        response
 }
 
 /// 「从上游同步上下文窗口 / 思考等级」的第一步（#2807）：拉上游 `/models`，读每个模型的元数据，
