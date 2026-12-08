@@ -772,6 +772,7 @@ pub fn record_failure_with_policy(
             entry.quota_cooldown_started_at = None;
             let model = model_key(upstream_model);
             if model.is_empty() {
+                entry.quota_cooldown_started_at = None;
                 entry.consecutive_rate_limits = entry.consecutive_rate_limits.saturating_add(1);
                 let backoff = rate_limit_backoff(*retry_after, entry.consecutive_rate_limits);
                 entry.cooldown_until = Some(now + backoff);
@@ -793,6 +794,7 @@ pub fn record_failure_with_policy(
         }
         FailureClass::AuthInvalid if !disable_on_auth_error => {
             entry.cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
+            entry.quota_cooldown_started_at = None;
         }
         FailureClass::AuthInvalid => {
             entry.disabled_fingerprint = Some(key.fingerprint);
@@ -847,15 +849,15 @@ pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&
     }
 }
 
-/// 只解除本次重置前已存在的官方额度冷却，保留并发失败和其他健康状态。
-pub(super) fn clear_official_quota_cooldown(relay_id: &str, reset_started_at: Instant) {
+pub(super) fn official_health_key(relay: &RelayProfile) -> (String, String) {
+    (relay.id.clone(), account_key_id(relay, OFFICIAL_KEY_ID))
+}
+
+/// 只解除本次重置前已存在的账号级额度冷却，保留并发失败和其他健康状态。
+pub(super) fn clear_quota_cooldown(key: &(String, String), reset_started_at: Instant) {
     let mut state = lock();
-    if let Some(entry) = state
-        .keys
-        .get_mut(&(relay_id.into(), OFFICIAL_KEY_ID.into()))
-        && entry
-            .quota_cooldown_started_at
-            .is_some_and(|since| since <= reset_started_at)
+    if let Some(entry) = state.keys.get_mut(key)
+        && entry.quota_cooldown_started_at.is_some_and(|since| since <= reset_started_at)
     {
         entry.cooldown_until = None;
         entry.quota_cooldown_started_at = None;
@@ -1170,6 +1172,36 @@ mod tests {
     use crate::settings::{RelayApiKey, RelayMode};
     use reqwest::header::{HeaderMap, HeaderValue};
 
+    #[test]
+    fn quota_reset_releases_only_the_matching_accounts_older_quota_cooldown() {
+        let mut profile = relay("quota-reset-account", &[]);
+        profile.account_id = "second-account".into();
+        let key = KeyRef {
+            relay_id: profile.id.clone(),
+            key_id: profile.account_id.clone(),
+            fingerprint: 0,
+        };
+        let primary = KeyRef { key_id: OFFICIAL_KEY_ID.into(), ..key.clone() };
+        let health_key = official_health_key(&profile);
+        let started = Instant::now();
+        let later = started + Duration::from_secs(1);
+        let quota = FailureClass::QuotaExhausted { reset_after: Some(Duration::from_secs(60)) };
+        record_failure(&primary, "", &quota, started);
+        record_failure(&key, "", &quota, started);
+        record_failure(&key, "limited-model", &FailureClass::RateLimited { retry_after: None }, later);
+        clear_quota_cooldown(&health_key, started);
+        assert!(cooling_remaining(&primary, "", later).is_some());
+        assert!(cooling_remaining(&key, "", later).is_none());
+        assert!(cooling_remaining(&key, "limited-model", later).is_some());
+        record_failure(&key, "", &quota, later);
+        clear_quota_cooldown(&health_key, started);
+        assert!(cooling_remaining(&key, "", later).is_some());
+        record_failure(&key, "", &FailureClass::AuthInvalid, later);
+        clear_quota_cooldown(&health_key, later);
+        assert_eq!(cooling_remaining(&key, "", later), Some(OFFICIAL_AUTH_COOLDOWN));
+        reset(&profile.id);
+    }
+
     fn relay(id: &str, keys: &[(&str, &str)]) -> RelayProfile {
         RelayProfile {
             id: id.to_string(),
@@ -1222,18 +1254,19 @@ mod tests {
         };
         let selected = official("kp-reset-selected");
         let other = official("kp-reset-other");
+        let health = |key: &KeyRef| (key.relay_id.clone(), key.key_id.clone());
         let now = Instant::now();
         let exhausted = FailureClass::QuotaExhausted { reset_after: None };
         for key in [&selected, &other] {
             record_failure(key, "", &exhausted, now);
         }
-        clear_official_quota_cooldown(&selected.relay_id, now);
+        clear_quota_cooldown(&health(&selected), now);
         assert!(cooling_remaining(&selected, "", now).is_none());
         assert!(cooling_remaining(&other, "", now).is_some());
 
         let later = now + Duration::from_secs(1);
         record_failure(&selected, "", &exhausted, later);
-        clear_official_quota_cooldown(&selected.relay_id, now);
+        clear_quota_cooldown(&health(&selected), now);
         assert!(cooling_remaining(&selected, "", later).is_some());
 
         for failure in [
@@ -1241,7 +1274,7 @@ mod tests {
             FailureClass::AuthInvalid,
         ] {
             record_failure(&selected, "", &failure, later);
-            clear_official_quota_cooldown(&selected.relay_id, later);
+            clear_quota_cooldown(&health(&selected), later);
             assert!(cooling_remaining(&selected, "", later).is_some());
         }
     }

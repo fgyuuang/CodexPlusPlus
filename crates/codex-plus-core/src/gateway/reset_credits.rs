@@ -355,7 +355,7 @@ impl Redemption {
 
 struct ResetStart {
     request_id: String,
-    relay_id: String,
+    health_key: (String, String),
     started_at: Instant,
 }
 
@@ -370,7 +370,7 @@ fn forget_reset_start(path: &Path) -> Option<ResetStart> {
         .remove(path)
 }
 
-fn record_reset_start(operation: &Redemption, relay_id: &str, started_at: Instant) {
+fn record_reset_start(operation: &Redemption, health_key: (String, String), started_at: Instant) {
     if !operation.fresh {
         return;
     }
@@ -387,7 +387,7 @@ fn record_reset_start(operation: &Redemption, relay_id: &str, started_at: Instan
         operation.path.clone(),
         ResetStart {
             request_id: operation.request_id.clone(),
-            relay_id: relay_id.to_owned(),
+            health_key,
             started_at,
         },
     );
@@ -407,7 +407,7 @@ fn finish_reset(operation: &mut Redemption, outcome: ConsumeOutcome) -> anyhow::
         && start.request_id == operation.request_id
         && outcome.redeemed()
     {
-        super::key_pool::clear_official_quota_cooldown(&start.relay_id, start.started_at);
+        super::key_pool::clear_quota_cooldown(&start.health_key, start.started_at);
     }
     Ok(())
 }
@@ -571,7 +571,11 @@ pub async fn consume(relay: &RelayProfile, confirmation: &str) -> anyhow::Result
     let client = client_for(relay)?;
     let mut operation = Redemption::open(&operations_dir(), &credential.account_id, confirmation)?;
     let url = format!("{CHATGPT_RESET_CREDITS_URL}{CHATGPT_RESET_CONSUME_SUFFIX}");
-    record_reset_start(&operation, &relay.id, Instant::now());
+    record_reset_start(
+        &operation,
+        super::key_pool::official_health_key(relay),
+        Instant::now(),
+    );
     let outcome = send_redemption(&client, &url, &credential, &operation.request_id).await?;
     // 收到服务端响应后清缓存：下次读到的才是服务端的真实状态。
     forget(&relay.id);
@@ -897,7 +901,11 @@ mod tests {
         key_pool::record_failure(&alias, "", &exhausted, now);
         let first = open_current(root.path(), &credential.account_id);
         let request_id = first.request_id.clone();
-        record_reset_start(&first, &original.relay_id, now);
+        record_reset_start(
+            &first,
+            (original.relay_id.clone(), original.key_id.clone()),
+            now,
+        );
         assert!(
             send_redemption(&client, &url, &credential, &request_id)
                 .await
@@ -917,7 +925,11 @@ mod tests {
         assert!(key_pool::cooling_remaining(&original, "", now).is_some());
         let mut retry =
             Redemption::open(root.path(), &credential.account_id, &pending.confirmation).unwrap();
-        record_reset_start(&retry, &alias.relay_id, now + Duration::from_secs(1));
+        record_reset_start(
+            &retry,
+            (alias.relay_id.clone(), alias.key_id.clone()),
+            now + Duration::from_secs(1),
+        );
         let outcome = send_redemption(&client, &url, &credential, &retry.request_id)
             .await
             .unwrap();
@@ -948,7 +960,11 @@ mod tests {
             let started_at = Instant::now();
             let first = open_current(root.path(), account);
             if has_start {
-                record_reset_start(&first, &key.relay_id, started_at);
+                record_reset_start(
+                    &first,
+                    (key.relay_id.clone(), key.key_id.clone()),
+                    started_at,
+                );
             }
             drop(first);
             let later = started_at + Duration::from_secs(1);
@@ -959,7 +975,7 @@ mod tests {
                 later,
             );
             let mut retry = open_current(root.path(), account);
-            record_reset_start(&retry, &key.relay_id, later);
+            record_reset_start(&retry, (key.relay_id.clone(), key.key_id.clone()), later);
             finish_reset(&mut retry, ConsumeOutcome::AlreadyRedeemed).unwrap();
             assert!(key_pool::cooling_remaining(&key, "", later).is_some());
             key_pool::reset(&key.relay_id);
