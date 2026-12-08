@@ -309,6 +309,11 @@ test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没�
   assert.match(unifiedList, /"set_gateway_pool_member", \{ agents: \["codex"\], id: entry\.id, used: !aggOn \}/);
   assert.match(unifiedList, /\{0\} 家仅支持聚合模式/);
   assert.match(unifiedList, /\{0\} 家仅支持直连模式/);
+  assert.match(unifiedList, /查看并使用 ChatGPT 重置券/);
+  assert.match(unifiedList, /openPoolDialog\(\{ kind: "edit", id: entry\.id, scope: "full" \}\)/);
+  assert.match(readSource("./GatewayProviders.tsx"), /export function ResetCreditsRow/);
+  assert.match(readSource("./CodexPoolEditHost.tsx"), /<ResetCreditsRow busy=\{busy\} entry=\{entry\} run=\{run\} \/>/);
+  assert.match(readSource("./ProviderFormDialog.tsx"), /subscriptionAction\?: ReactNode/);
   // 合并规则在共用模块里（Codex 里的供应商页经 42 分片用同一份），管理器从那里引入。
   assert.match(readSource("./codex-unified-providers.ts"), /return item\.profile !== null \|\| item\.poolEntry\?\.account === "chatgpt";/);
   assert.match(readSource("./codex-unified-providers.ts"), /if \(isPureOfficial && hasChatgptAccount && options\?\.activeOfficialExternalId !== profile\.id\)/);

@@ -1266,3 +1266,69 @@
   border-radius: 2px 2px 0 0;
   background: hsl(var(--foreground));
 }
+
+/* ChatGPT 订阅账号的重置券操作沿用详情行结构，在弹窗里改成三列。 */
+.gw-portal .gw-reset-detail {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid hsl(var(--border));
+}
+
+.gw-portal .gw-reset-detail .gw-reset-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  min-height: 0;
+  padding: 0;
+}
+
+.gw-portal .gw-reset-detail .gw-reset-value {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gw-portal .gw-reset-detail .gw-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.gw-portal .gw-reset-detail .gw-reset-list {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gw-portal .gw-reset-detail .gw-reset-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  color: var(--gw-mute, hsl(var(--muted-foreground)));
+  font-size: 11.5px;
+}
+
+.gw-portal .gw-reset-detail .gw-reset-pending {
+  color: var(--gw-warn, hsl(var(--status-warning)));
+  font-size: 11.5px;
+}
+
+@media (max-width: 720px) {
+  .gw-portal .gw-reset-detail .gw-reset-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .gw-portal .gw-reset-detail .gw-detail-label,
+  .gw-portal .gw-reset-detail .gw-detail-value {
+    grid-column: 1 / -1;
+  }
+
+  .gw-portal .gw-reset-detail .gw-detail-actions {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}

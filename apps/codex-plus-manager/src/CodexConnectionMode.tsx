@@ -385,6 +385,17 @@ export function CodexProviderList({
           }}>
           <RefreshCw size={15} className={busy === `quota:${entry.id}` ? "animate-spin" : undefined} />
         </button>}
+        {isChatgptAccount && entry ? (
+          <button
+            aria-label={t("查看并使用 ChatGPT 重置券")}
+            className="cx-secondary"
+            onClick={() => openPoolDialog({ kind: "edit", id: entry.id, scope: "full" })}
+            title={t("查看并使用 ChatGPT 重置券")}
+            type="button"
+          >
+            {t("重置券")}
+          </button>
+        ) : null}
         {entry && hasHealthIssue ? (
           <button
             className="cx-secondary"
