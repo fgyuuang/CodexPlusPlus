@@ -201,7 +201,7 @@ async function readResetCardOperation(id: string): Promise<ResetCardOperation> {
 }
 
 /** 账号级后端记录是唯一操作状态；页面关闭或供应商别名切换均不改变它。 */
-function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
+export function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
   const cards = entry.resetCredits ?? null;
   const usable = usableResetCardCount(entry);
   const soonest = soonestResetCardExpiry(entry);
