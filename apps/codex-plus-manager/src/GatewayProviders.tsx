@@ -1062,7 +1062,7 @@ function PoolRow({
           {...listeners}
           aria-label={t("拖动排序")}
           className="gw-grip"
-          title={t("拖动排序：同一个模型有多家时按这个顺序尝试")}
+          title={t("拖动调整 Codex 模型菜单中的供应商顺序。多家自动切换也按此顺序尝试。")}
         >
           <GripVertical className="h-4 w-4" />
         </span>

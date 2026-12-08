@@ -3848,7 +3848,7 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   opacity: 0.7;
 }
 
-.shell .gw-reset-value {
+:is(.shell, .gw-portal) .gw-reset-value {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -3856,26 +3856,26 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   min-width: 0;
 }
 
-.shell .gw-reset-count {
+:is(.shell, .gw-portal) .gw-reset-count {
   font-variant-numeric: tabular-nums;
   font-weight: 500;
 }
 
-.shell .gw-reset-count[data-tone="ok"] {
+:is(.shell, .gw-portal) .gw-reset-count[data-tone="ok"] {
   color: var(--gw-ok);
 }
 
-.shell .gw-reset-count[data-tone="none"] {
+:is(.shell, .gw-portal) .gw-reset-count[data-tone="none"] {
   color: var(--gw-mute);
 }
 
-.shell .gw-reset-expiry {
+:is(.shell, .gw-portal) .gw-reset-expiry {
   color: var(--gw-mute);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
-.shell .gw-reset-list {
+:is(.shell, .gw-portal) .gw-reset-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -3885,7 +3885,7 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   list-style: none;
 }
 
-.shell .gw-reset-list li {
+:is(.shell, .gw-portal) .gw-reset-list li {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 12px;
@@ -3894,11 +3894,11 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
   font-variant-numeric: tabular-nums;
 }
 
-.shell .gw-reset-list li[data-tone="done"] {
+:is(.shell, .gw-portal) .gw-reset-list li[data-tone="done"] {
   opacity: 0.55;
 }
 
-.shell .gw-reset-pending {
+:is(.shell, .gw-portal) .gw-reset-pending {
   width: 100%;
   color: var(--gw-warn);
   font-size: 11.5px;

@@ -95,7 +95,7 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     const loadNative = invoke<NativeInstalledPlugin[]>("list_native_installed_plugins").then((result) => {
       if (requests.isCurrentCatalog(sequence)) setNativeInstalled(result);
     }).catch((cause) => {
-      if (requests.isCurrentCatalog(sequence)) setNativeError(String(cause));
+      if (requests.isCurrentCatalog(sequence)) setNativeError(tf("无法读取 Codex 已安装插件。{0}", [String(cause)]));
     });
     if (cached && !refresh) {
       await loadNative;
