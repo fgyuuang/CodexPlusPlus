@@ -194,6 +194,9 @@ fn selected_aggregate_exposes_only_members_and_rejects_stale_bindings() {
     settings
         .aggregate_relay_profiles
         .push(AggregateRelayProfile {
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
             auto_review_relay_id: String::new(),
             id: "selected-aggregate".to_string(),
             name: "选中聚合".to_string(),
@@ -584,6 +587,9 @@ async fn aggregate_deepseek_alias_uses_selected_member_and_never_fails_over() {
     ];
     let aggregate_id = "aggregate-test";
     settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
         auto_review_relay_id: String::new(),
         id: aggregate_id.to_string(),
         name: "selected aggregate".to_string(),

@@ -585,6 +585,9 @@ async fn model_catalog_displays_official_auth_before_aggregate_provider_targets(
                     },
                 ],
                 aggregate_relay_profiles: vec![codex_plus_core::settings::AggregateRelayProfile {
+                    memory_relay_id: String::new(),
+                    memory_extract_model: String::new(),
+                    memory_consolidation_model: String::new(),
                     auto_review_relay_id: String::new(),
                     id: "aggregate".to_string(),
                     name: "聚合".to_string(),

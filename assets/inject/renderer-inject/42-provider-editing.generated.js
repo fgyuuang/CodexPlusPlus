@@ -287,9 +287,12 @@ var codexPlusProviderEditing = (() => {
 
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
-    return zh;
+    const translate = globalThis.__codexPlusTranslateText;
+    return typeof translate === "function" ? translate(zh) : zh;
   }
   function tf(key, args) {
+    const translateTemplate = globalThis.__codexPlusTranslateTemplate;
+    if (typeof translateTemplate === "function") return translateTemplate(key, args);
     return String(key).replace(/\{(\d+)\}/g, (match, index) => {
       const value = args[Number(index)];
       return value === void 0 || value === null ? match : String(value);
@@ -1343,7 +1346,10 @@ ${key} = ${value}`]);
         })),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
       };
     });
   }
@@ -1661,8 +1667,20 @@ ${key} = ${value}`]);
       profileId: route.profileId,
       priority: clampAggregateRoutePriority(route.priority)
     }));
-    const defaultRelayId = normalizeAggregateDefaultRelayId(aggregate?.defaultRelayId, new Set(members.map((member) => member.profileId)));
-    const autoReviewRelayId = normalizeAggregateDefaultRelayId(aggregate?.autoReviewRelayId, new Set(members.map((member) => member.profileId)));
+    const defaultRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.defaultRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const autoReviewRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.autoReviewRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const memoryRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.memoryRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+    const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -1672,7 +1690,10 @@ ${key} = ${value}`]);
       routes,
       defaultRelayId,
       syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
-      autoReviewRelayId
+      autoReviewRelayId,
+      memoryRelayId,
+      memoryExtractModel,
+      memoryConsolidationModel
     };
   }
   function clampAggregateWeight(value) {
@@ -1831,7 +1852,10 @@ ${key} = ${value}`]);
         routes: normalizeAggregateRoutes(aggregate.routes ?? []),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
       }
     };
   }
@@ -3427,7 +3451,8 @@ ${count + 1}`;
     }
   }
   function formatMoney(amount, currency) {
-    return `${currencySymbol(currency)}${amount.toFixed(2)}`;
+    const formatted = Number.isFinite(amount) ? amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : amount.toFixed(2);
+    return `${currencySymbol(currency)}${formatted}`;
   }
   function cacheHitRate(counts) {
     return counts.inputTokens > 0 ? counts.cachedTokens / counts.inputTokens : null;
@@ -3974,10 +3999,23 @@ ${count + 1}`;
   function upstreamUrl(profile) {
     return (profile.upstreamBaseUrl.trim() || profile.baseUrl.trim()).replace(/\/+$/, "");
   }
+  function isLoopbackBaseUrl(raw) {
+    const text = raw.trim();
+    if (!text) return false;
+    try {
+      const url = new URL(/^https?:\/\//i.test(text) ? text : `http://${text}`);
+      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0" || host.endsWith(".localhost");
+    } catch {
+      return false;
+    }
+  }
   function relayBillingProbeEligible(profile) {
     if (profile.relayMode === "aggregate" || profile.noAuth) return false;
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    return Boolean(upstreamUrl(profile) && activeApiKey(profile));
+    const url = upstreamUrl(profile);
+    if (!url || isLoopbackBaseUrl(url)) return false;
+    return Boolean(activeApiKey(profile));
   }
   function fingerprint(text) {
     let hash = 2166136261;
@@ -3992,7 +4030,7 @@ ${count + 1}`;
 ${activeApiKey(profile)}`)}`;
   }
   function relayBillingGatewayCacheKey(entry) {
-    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim()) return "";
+    if (entry.account || entry.official || entry.balanceApi || entry.keyCount <= 0 || !entry.baseUrl.trim() || isLoopbackBaseUrl(entry.baseUrl)) return "";
     const url = entry.baseUrl.trim().replace(/\/+$/, "");
     const access = entry.newapiAccess ? `
 ${entry.newapiAccess.masked}

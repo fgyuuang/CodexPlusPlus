@@ -41,7 +41,6 @@ fn account_auth(account: &str, generation: &str) -> String {
 
 fn aggregate_profile(sync: bool, default_member: &str) -> AggregateRelayProfile {
     AggregateRelayProfile {
-        auto_review_relay_id: String::new(),
         id: AGGREGATE_ID.to_string(),
         name: "聚合供应商".to_string(),
         session_provider: RelaySessionProvider::Custom,
@@ -54,6 +53,10 @@ fn aggregate_profile(sync: bool, default_member: &str) -> AggregateRelayProfile 
         routes: Vec::new(),
         default_relay_id: default_member.to_string(),
         sync_default_member_login: sync,
+        auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
         model_mappings_enabled: true,
         model_mappings: Vec::new(),
     }

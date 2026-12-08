@@ -323,12 +323,24 @@ async fn open_candidates(
                     &candidate.upstream_model,
                 );
             }
-            let attempt = match native {
-                Some(passthrough) => {
-                    trace.wire_api = "AnthropicMessages".to_string();
-                    attempt_native(candidate, passthrough, &request).await
+            let attempt = tokio::select! {
+                res = async {
+                    match native {
+                        Some(passthrough) => {
+                            trace.wire_api = "AnthropicMessages".to_string();
+                            attempt_native(candidate, passthrough, &request).await
+                        }
+                        None => attempt_pipeline(settings, candidate, &request, has_more).await,
+                    }
+                } => res,
+                _ = client_gone(request.client) => {
+                    slot.cancel();
+                    anyhow::bail!("客户端已断开或取消，已主动中断上游请求");
                 }
-                None => attempt_pipeline(settings, candidate, &request, has_more).await,
+                _ = crate::request_log::wait_cancelled(request.live_request_id) => {
+                    slot.cancel();
+                    anyhow::bail!("请求已在请求日志中手动取消");
+                }
             };
             let failure = match attempt {
                 Ok(Attempt::Success(mut upstream)) => {
@@ -480,6 +492,9 @@ async fn open_candidates(
             _ = client_gone(request.client) => {
                 anyhow::bail!("客户端已断开，放弃等待 Codex++ 本地限速的名额");
             }
+            _ = crate::request_log::wait_cancelled(request.live_request_id) => {
+                anyhow::bail!("请求已在请求日志中手动取消");
+            }
         }
         queued += now.elapsed();
         pending = deferred;
@@ -582,6 +597,9 @@ async fn wait_for_cooling_key<'a>(
             _ = tokio::time::sleep(remaining) => {}
             _ = client_gone(request.client) => {
                 anyhow::bail!("客户端已断开，放弃等待冷却中的上游 Key");
+            }
+            _ = crate::request_log::wait_cancelled(request.live_request_id) => {
+                anyhow::bail!("请求已在请求日志中手动取消");
             }
         }
     }

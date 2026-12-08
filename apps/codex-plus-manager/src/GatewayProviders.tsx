@@ -802,6 +802,8 @@ export function ProviderAdder({
   const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
   const [importOnly, setImportOnly] = useState(startWith === "import");
   const [form, setForm] = useState<FormState | null>(null);
+  const [pasteAuthOpen, setPasteAuthOpen] = useState(false);
+  const [pasteAuthText, setPasteAuthText] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
   const [workbuddyRealm, setWorkbuddyRealm] = useState<WorkBuddyRealm | null>(null);
   const { login, dialog } = useAccountLogin(payload, run, notify);
@@ -836,6 +838,7 @@ export function ProviderAdder({
             setLoggingIn(true);
             void login(kind, skipAgents).finally(onClose);
           }}
+          onPasteAuthJson={() => { setCatalogOpen(false); setPasteAuthOpen(true); }}
           onPreset={(preset) => { setCatalogOpen(false); setForm({ mode: "preset", preset }); }}
           owner={owner}
           payload={payload}
@@ -866,6 +869,21 @@ export function ProviderAdder({
           if (await run("add:workbuddy", "create_gateway_workbuddy_lane", { realm: workbuddyRealm, baseUrl, apiKey, skipAgents }, t("接入 WorkBuddy"))) onClose();
         }}
       /> : null}
+      {pasteAuthOpen ? (
+        <PasteAuthJsonDialog
+          busy={busy}
+          value={pasteAuthText}
+          onChange={setPasteAuthText}
+          onClose={() => { setPasteAuthOpen(false); onClose(); }}
+          onSubmit={async () => {
+            if (await run("add:paste-auth", "import_gateway_chatgpt_auth_json", { authJson: pasteAuthText, skipAgents }, t("导入 auth.json"))) {
+              setPasteAuthText("");
+              setPasteAuthOpen(false);
+              onClose();
+            }
+          }}
+        />
+      ) : null}
       {form ? (
         <ProviderFormDialog
           agentPicks={agentPicks}
@@ -1051,8 +1069,7 @@ function PoolRow({
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
-          <small>{sub}</small>
-          <ProviderRowReadings entry={entry} />
+          <small>{sub}<ProviderRowReadings entry={entry} /></small>
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (
@@ -1505,6 +1522,7 @@ function ProviderCatalog({
   onCustom,
   onWorkBuddy,
   onLogin,
+  onPasteAuthJson,
   agentPicks,
   skipAgents,
   owner,
@@ -1520,6 +1538,7 @@ function ProviderCatalog({
   onCustom: () => void;
   onWorkBuddy: (realm: WorkBuddyRealm) => void;
   onLogin: (kind: AccountKind) => void;
+  onPasteAuthJson?: () => void;
   agentPicks: ReactNode;
   skipAgents: GatewayAgentId[];
   /** 同 ProviderAdder 的 `owner`。 */
@@ -1546,15 +1565,16 @@ function ProviderCatalog({
       onClick: () => onPreset(preset),
     }));
   const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
-  const subscriptions: CatalogItem[] = directOnly ? [] : (
+  // 直连模式下保留支持官方直连的 ChatGPT 订阅账号，只隐藏必须经本地服务代登录的订阅（#3475）。
+  const subscriptions: CatalogItem[] = (
     [
-      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅") },
-      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号") },
-      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅") },
-      { kind: "grok", name: "SuperGrok", sub: t("官方订阅") },
-    ] as Array<{ kind: AccountKind; name: string; sub: string }>
+      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅"), supportsDirect: true },
+      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号"), supportsDirect: false },
+      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅"), supportsDirect: false },
+      { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
+    ] as Array<{ kind: AccountKind; name: string; sub: string; supportsDirect: boolean }>
   )
-    .filter((item) => hit(item.name, t("订阅")))
+    .filter((item) => (!directOnly || item.supportsDirect) && hit(item.name, t("订阅")))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
@@ -1571,6 +1591,15 @@ function ProviderCatalog({
     })).filter(item => hit(item.name)),
     ...(hit(t("自定义")) ? [{ key: "custom", name: t("自定义"), icon: <span className="gw-avatar gw-avatar-plus" data-size="sm"><Plus className="h-3.5 w-3.5" /></span>, onClick: onCustom }] : []),
   ];
+  if (!directOnly && onPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", t("粘贴导入"))) {
+    subscriptions.push({
+      key: "login:paste-auth-json",
+      name: "ChatGPT auth.json",
+      sub: t("粘贴 auth.json / Token"),
+      added: false,
+      onClick: onPasteAuthJson,
+    });
+  }
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
   const experimentalSubscriptions: CatalogItem[] = directOnly ? [] : (payload?.subscriptions ?? [])
     .map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name }))
@@ -1898,6 +1927,57 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
 }
 
 /** 私有接口订阅登录前的弹窗：选登录方式，粘贴凭据时填内容；附带订阅的说明与风险提示。 */
+function PasteAuthJsonDialog({
+  busy,
+  value,
+  onChange,
+  onClose,
+  onSubmit,
+}: {
+  busy: string | null;
+  value: string;
+  onChange: (value: string) => void;
+  onClose: () => void;
+  onSubmit: () => void;
+}) {
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  return createPortal(
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal" style={{ maxWidth: 520 }}>
+        <header className="pf-head">
+          <div>
+            <strong id={titleId}>{t("粘贴 auth.json 导入 ChatGPT 账号")}</strong>
+            <small>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</small>
+          </div>
+          <button aria-label={t("关闭")} className="pf-icon" onClick={onClose} type="button"><X /></button>
+        </header>
+        <div className="pf-body" style={{ display: "grid", gap: 10 }}>
+          <p className="pf-note">
+            {t("提示：不要与另一处同时使用同一份 refresh_token 刷新，否则其中一边可能失效。")}
+          </p>
+          <textarea
+            rows={8}
+            className="pf-mono"
+            style={{ width: "100%", padding: 10, borderRadius: 8, border: "1px solid var(--border, #d4d4d8)", background: "var(--surface, transparent)", fontSize: 12 }}
+            placeholder={'{\n  "auth_mode": "chatgpt",\n  "tokens": {\n    "access_token": "...",\n    "refresh_token": "...",\n    "id_token": "..."\n  }\n}'}
+            spellCheck={false}
+            value={value}
+            onChange={(event) => onChange(event.currentTarget.value)}
+          />
+        </div>
+        <footer className="pf-foot">
+          <button className="gw-soft-button" onClick={onClose} type="button">{t("取消")}</button>
+          <button className="gw-primary-button" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+            {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
+          </button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function SubscriptionLoginDialog({
   item,
   onCancel,

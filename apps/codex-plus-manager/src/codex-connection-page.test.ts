@@ -91,8 +91,9 @@ test("直连供应商和高级开关仍使用完整设置，关闭配置切换�
   assert.equal(list.props.form, direct);
   assert.equal(list.props.form.relayProfiles.length, 2);
   assert.ok(nodes.some((node) => node.type === "NativeAuthControl"));
-  const toggle = nodes.find((node) => node.type === "input" && node.props["aria-label"] === "启用供应商配置切换")!;
-  toggle.props.onChange({ currentTarget: { checked: false } });
+  const toggle = nodes.find((node) => node.type === "Switch" && node.props.label === "启用供应商配置切换")!;
+  assert.equal(toggle.props.on, true);
+  toggle.props.onToggle();
   await Promise.resolve();
   assert.equal(h.saved[0].relayProfiles, direct.relayProfiles);
   assert.equal(h.saved[0].activeRelayId, "legacy-api");

@@ -325,7 +325,7 @@ test("Skills 与 MCP 同一种行：每个 Skill 一行，右侧每个 Agent 一
   const css = readSource("./ManagementPages.css");
   assert.match(extra, /<CxRow className="cx-skill-row"/);
   // 列数组是每一行的属性，按隐藏设置过滤并用 useMemo 保持引用稳定。
-  assert.match(extra, /const agentColumns = useMemo<McpAgentId\[\]>\(\n\s*\(\) => filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents\)/);
+  assert.match(extra, /const agentColumns = useMemo<McpAgentId\[\]>\(\n\s*\(\) => filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents, showGrok\)/);
   // 行里每个 Agent 一枚开关；分组标题同一列是这一组的批量开关。
   assert.match(extra, /agentColumns\.map\(\(agent\) => \{[\s\S]*?return <AgentToggle /);
   assert.match(extra, /agentColumns\.map\(\(agent\) => <GroupAgentSelect /);
@@ -533,7 +533,7 @@ test("Codex 被网关接管时隐藏旧版供应商功能；总开关关闭时�
   assert.doesNotMatch(screen, /actions=\{takenOverByGateway \? null : \(/);
   // 总开关收进页面底部「高级」；关闭时页面顶部一条提示带「打开配置切换」。
   // 被网关接管时整个「高级」不显示；只有总开关被关掉时才显示，好把它重新打开。
-  assert.match(screen, /\{takenOverByGateway && normalized\.relayProfilesEnabled \? null : \(\r?\n\s*<>[\s\S]*?className="switch-row compact relay-master-switch/);
+  assert.match(screen, /\{takenOverByGateway && normalized\.relayProfilesEnabled \? null : \(\r?\n\s*<>[\s\S]*?<Switch[\s\S]*?label=\{t\("启用供应商配置切换"\)\}/);
   assert.match(screen, /onClick=\{\(\) => void saveRelaySettings\(\{ \.\.\.normalized, relayProfilesEnabled: true \}\)\}/);
   // 加进来的供应商两种方式都能用（直连供应商以引用的方式就在共享供应商里），按钮不再分「添加直连供应商」。
   assert.match(screen, /onClick=\{openCatalog\}[^>]*>\s*<Plus \/>\s*\{t\("添加供应商"\)\}/);

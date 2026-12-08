@@ -55,6 +55,9 @@ fn aggregate(strategy: AggregateRelayStrategy) -> AggregateRelayProfile {
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     }
 }
 
@@ -81,6 +84,9 @@ fn aggregate_with_id(id: &str, strategy: AggregateRelayStrategy) -> AggregateRel
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     }
 }
 
@@ -1140,6 +1146,9 @@ fn aggregate_route_serializes_with_camel_case_fields() {
         default_relay_id: String::new(),
         sync_default_member_login: false,
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     };
 
     let serialized = serde_json::to_string(&profile).unwrap();

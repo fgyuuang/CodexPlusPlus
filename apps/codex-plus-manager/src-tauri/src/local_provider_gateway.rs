@@ -522,6 +522,7 @@ mod tests {
                     input: 2.0,
                     cached_input: 1.0,
                     output: 3.0,
+                    ..Default::default()
                 });
                 Ok(())
             })

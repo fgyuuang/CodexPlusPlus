@@ -1471,6 +1471,17 @@ pub fn save_gateway_responses_websocket(enabled: bool) -> CommandResult<Option<G
     respond("网关选项已保存。", "保存网关选项失败", result)
 }
 
+#[tauri::command]
+pub fn save_gateway_redaction(
+    redaction: codex_plus_core::gateway::redaction::RedactionSettings,
+) -> CommandResult<Option<GatewayPayload>> {
+    let result = GatewayStore::default().update(|gateway| {
+        gateway.redaction = redaction;
+        Ok(())
+    });
+    respond("脱敏设置已保存。", "保存脱敏设置失败", result)
+}
+
 /// 本机已登录、还没进池的订阅账号（供应商页提示导入）。开关关着时不扫描，返回空。
 /// 单独一条命令、不放进 [`GatewayPayload`]：读 sqlite / 登录文件不便宜，payload 每次改动都会重建。
 #[tauri::command]
@@ -2044,6 +2055,83 @@ pub fn cancel_gateway_provider_test() -> CommandResult<()> {
             PROBE_CANCELLED
         } else {
             "没有进行中的测试。"
+        },
+        (),
+    )
+}
+
+/// 进行中的推理档位验证：(序号, 中止函数)。同一时间只留一个，开始新的验证时中止上一个。
+static REASONING_PROBE_TASK: std::sync::Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>> =
+    std::sync::Mutex::new(None);
+static REASONING_PROBE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// 验证被用户取消时的提示；界面按 status `cancelled` 识别。
+const REASONING_PROBE_CANCELLED: &str = "验证已取消。";
+
+fn reasoning_probe_slot() -> std::sync::MutexGuard<'static, Option<(u64, Box<dyn FnOnce() + Send>)>>
+{
+    REASONING_PROBE_TASK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 验证一个模型的推理档位：逐档发一条最小请求（见 `gateway::probe`），
+/// 报出每档是「生效 / 接受但没思考 / 拒收」以及耗时和原因。
+///
+/// 只由用户在模型配置里手动触发；串行发送，遇到 401/403、连不上或超时会熔断剩余档位；
+/// 不写任何配置——要用验证结果收敛档位，由界面在用户二次确认后走既有的模型覆盖字段。
+/// 在后台任务里跑，可用 [`cancel_gateway_model_reasoning_probe`] 取消。
+#[tauri::command]
+pub async fn probe_gateway_model_reasoning_levels(
+    id: String,
+    model: String,
+    levels: Vec<String>,
+) -> CommandResult<Option<codex_plus_core::gateway::probe::ReasoningProbeReport>> {
+    let handle = tauri::async_runtime::spawn(async move {
+        let settings = SettingsStore::default().load().unwrap_or_default();
+        let gateway = GatewayStore::default().load()?;
+        codex_plus_core::gateway::probe::probe_reasoning_levels(
+            &settings, &gateway, &id, &model, &levels, None,
+        )
+        .await
+    });
+    let seq = REASONING_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let abort = handle.inner().abort_handle();
+    if let Some((_, previous)) = reasoning_probe_slot().replace((seq, Box::new(move || abort.abort())))
+    {
+        previous();
+    }
+    let joined = handle.await;
+    {
+        let mut slot = reasoning_probe_slot();
+        if slot.as_ref().is_some_and(|(current, _)| *current == seq) {
+            *slot = None;
+        }
+    }
+    match joined {
+        Ok(Ok(report)) => ok("验证完成。", Some(report)),
+        Ok(Err(error)) => failed(&format!("验证失败：{error:#}"), None),
+        Err(tauri::Error::JoinError(error)) if error.is_cancelled() => CommandResult {
+            status: "cancelled".to_string(),
+            message: REASONING_PROBE_CANCELLED.to_string(),
+            payload: None,
+        },
+        Err(error) => failed(&format!("验证失败：验证任务异常退出：{error}"), None),
+    }
+}
+
+/// 取消进行中的推理档位验证（关掉面板、点「取消」时调用）。没有进行中的验证时什么也不做。
+#[tauri::command]
+pub fn cancel_gateway_model_reasoning_probe() -> CommandResult<()> {
+    let cancelled = reasoning_probe_slot()
+        .take()
+        .map(|(_, abort)| abort())
+        .is_some();
+    ok(
+        if cancelled {
+            REASONING_PROBE_CANCELLED
+        } else {
+            "没有进行中的验证。"
         },
         (),
     )
@@ -3415,6 +3503,56 @@ pub async fn load_gateway_usage(
         .unwrap_or_else(|error| failed(&format!("读取用量失败：{error}"), None))
 }
 
+/// 公开价格表内存缓存：只缓存成功读到的表（绝不缓存 `None`），轮询路径反复命中时不再每次
+/// 同步读盘反序列化数 MB JSON；预热完成后由预热方直接写入缓存，下一次轮询立即可用。
+fn public_catalog_cache(
+) -> &'static std::sync::Mutex<Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>>> {
+    static CACHE: std::sync::Mutex<Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>>> =
+        std::sync::Mutex::new(None);
+    &CACHE
+}
+
+fn usage_public_catalog() -> Option<std::sync::Arc<codex_plus_core::model_pricing::PriceCatalog>> {
+    if let Ok(guard) = public_catalog_cache().lock() {
+        if let Some(catalog) = guard.as_ref() {
+            return Some(catalog.clone());
+        }
+    }
+    // 内存缓存缺失：读一次本地缓存文件并写入内存缓存（只读盘不联网）。
+    let catalog = codex_plus_core::model_pricing::cached_catalog().map(std::sync::Arc::new);
+    if let Some(catalog) = catalog.as_ref() {
+        if let Ok(mut guard) = public_catalog_cache().lock() {
+            *guard = Some(catalog.clone());
+        }
+    }
+    catalog
+}
+
+/// 缓存缺失时后台拉一次价格表：成功后直接写入内存缓存，本次不带兜底费用，下次轮询就有了。
+/// 冷却期内不重复触发，避免断网时每次轮询都拉起一次最长 60 秒的下载。
+fn warm_public_catalog() {
+    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST_WARM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+    if let Ok(mut last) = LAST_WARM.lock() {
+        if last.is_some_and(|at| at.elapsed() < COOLDOWN) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Ok((catalog, _)) = codex_plus_core::model_pricing::load_catalog(false).await {
+            if let Ok(mut guard) = public_catalog_cache().lock() {
+                *guard = Some(std::sync::Arc::new(catalog));
+            }
+        }
+        WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 fn load_gateway_usage_blocking(
     range: &str,
 ) -> CommandResult<Option<codex_plus_core::gateway::usage::UsageSummary>> {
@@ -3430,7 +3568,20 @@ fn load_gateway_usage_blocking(
         .map(|value| value.as_millis() as u64)
         .unwrap_or_default();
     let gateway = GatewayStore::default().load().unwrap_or_default();
-    match UsageStore::default().summary(&local_day(now), days, &gateway) {
+    let store = UsageStore::default();
+    // 公开价格表（models.dev）兜底（#3464）：单次读用量文件，窗口内真的遇到「已删除且无价格存档」
+    // 的供应商行才读价格表缓存（阻塞线程、只读盘不联网）；缓存缺失时只后台预热一次（带冷却），
+    // 绝不在轮询路径等待网络。
+    let result = store.summary_with_fallback(&local_day(now), days, &gateway, || {
+        match usage_public_catalog() {
+            Some(catalog) => Some(catalog),
+            None => {
+                warm_public_catalog();
+                None
+            }
+        }
+    });
+    match result {
         Ok(summary) => ok("用量已加载。", Some(summary)),
         Err(error) => failed(&format!("读取用量失败：{error:#}"), None),
     }
@@ -3869,6 +4020,119 @@ pub async fn login_gateway_chatgpt(
     })
     .await;
     login_response(outcome, &before).await
+}
+
+/// 通过直接粘贴 `auth.json` 内容把 ChatGPT 订阅账号导入到供应商池（#2757、#1478）。
+#[tauri::command]
+pub async fn import_gateway_chatgpt_auth_json(
+    auth_json: String,
+    skip_agents: Option<Vec<String>>,
+    provider_id: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    let before = GatewayStore::default().load().unwrap_or_default();
+    use codex_plus_core::gateway::accounts;
+    let outcome: anyhow::Result<String> = async move {
+        let account = accounts::account_from_auth_json(&auth_json)?;
+        let store = GatewayStore::default();
+        if let Some(provider_id) = provider_id.filter(|id| !id.trim().is_empty()) {
+            let relay = accounts::chatgpt_relay(&account, &[]);
+            return codex_plus_core::gateway::credentials::add_account(&store, &provider_id, &relay);
+        }
+        let (_, updated) = store.update(|gateway| {
+            Ok(gateway
+                .providers
+                .iter_mut()
+                .find(|provider| accounts::refreshes_chatgpt_login(provider, &account.auth_contents))
+                .map(|provider| {
+                    provider.relay.auth_contents = account.auth_contents.clone();
+                    provider.relay.name.clone()
+                }))
+        })?;
+        if let Some(name) = updated {
+            return Ok(format!("已更新「{name}」的登录。"));
+        }
+        let mut relay = accounts::chatgpt_relay(&account, &[]);
+        let models = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&relay)
+            .await
+            .map(|(models, _)| models)
+            .unwrap_or_default();
+        relay = accounts::chatgpt_relay(&account, &models);
+        let name = relay.name.clone();
+        apply::add_provider(&store, relay, "import:auth_json", skip_agents.as_deref())?;
+        Ok(if models.is_empty() {
+            format!("已导入「{name}」。没读到模型列表，请在供应商里编辑补上。")
+        } else {
+            format!("已导入「{name}」，{} 个模型。", models.len())
+        })
+    }
+    .await;
+    login_response(LoginOutcome::Done(outcome), &before).await
+}
+
+/// 将共享供应商池中的 Responses / Chat 供应商复制为独立的 Codex 直连配置（#3377）。
+/// 复制后的直连配置标记 `direct_only = true`，不回流进共享池，两边独立编辑与删除。
+#[tauri::command]
+pub async fn copy_gateway_provider_to_direct(
+    id: String,
+) -> CommandResult<Option<serde_json::Value>> {
+    use codex_plus_core::settings::{RelayMode, RelayProtocol};
+    let result: anyhow::Result<serde_json::Value> = (|| {
+        let gateway = GatewayStore::default().load()?;
+        let provider = gateway
+            .providers
+            .iter()
+            .find(|item| item.relay.id == id)
+            .ok_or_else(|| anyhow::anyhow!("找不到共享供应商 {id}"))?;
+        if provider.linked_codex_relay.is_some() {
+            anyhow::bail!("该供应商已在直连列表中");
+        }
+        if codex_plus_core::gateway::accounts::relay_account_kind(&provider.relay).is_some() {
+            anyhow::bail!("订阅账号请直接在直连列表使用，无需复制");
+        }
+        if !matches!(
+            provider.relay.protocol,
+            RelayProtocol::Responses | RelayProtocol::ChatCompletions
+        ) {
+            anyhow::bail!("当前协议仅支持在聚合模式使用");
+        }
+        let settings_store = SettingsStore::default();
+        let mut settings = settings_store.load()?;
+        let base_id = format!("direct-{}", provider.relay.id);
+        let mut next_id = base_id.clone();
+        let mut suffix = 2usize;
+        while settings.relay_profiles.iter().any(|item| item.id == next_id) {
+            next_id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        let mut direct = provider.relay.clone();
+        direct.id = next_id.clone();
+        direct.relay_mode = RelayMode::PureApi;
+        direct.direct_only = true;
+        direct.accounts.clear();
+        direct.account_id.clear();
+        let name = direct.name.clone();
+        settings.relay_profiles.push(direct);
+        settings_store.save(&settings)?;
+        Ok(serde_json::json!({
+            "profileId": next_id,
+            "name": name,
+        }))
+    })();
+    match result {
+        Ok(payload) => {
+            let name = payload["name"].as_str().unwrap_or("");
+            CommandResult {
+                status: "ok".to_string(),
+                message: format!("已将「{name}」复制到直连列表（与共享供应商互相独立）。"),
+                payload: Some(payload),
+            }
+        }
+        Err(error) => CommandResult {
+            status: "failed".to_string(),
+            message: error.to_string(),
+            payload: None,
+        },
+    }
 }
 
 /// 账号类供应商（Copilot / SuperGrok）加进网关池；同一个账号（按 `identity_field`）已存在时只换凭据。

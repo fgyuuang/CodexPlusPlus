@@ -1839,8 +1839,8 @@ fn responses_to_chat_completions_with_context(
     if input_has_native_compaction(&body) {
         return Err(NativeCompactionUnsupported::history().into());
     }
-    // agent_message 的 encrypted_content 片段在 multi_agent v2 里实际承载明文任务；
-    // 转换时按文本透传，opaque 内容则明确失败，避免静默发空任务。
+    // Multi-agent v2 的明文任务照常透传，不可读的 agent 密文降级为提示。
+    degrade_unreadable_encrypted_agent_history(&mut body);
     let mut result = json!({});
 
     if let Some(model) = body.get("model") {
@@ -3819,6 +3819,135 @@ fn expand_compaction_item(item: &Value) -> Option<Value> {
     }))
 }
 
+/// 原生压缩项（#3106）降级成的占位说明：写给模型看，措辞与 [`COMPACTION_REPLAY_PREFIX`] 一样用英文。
+const NATIVE_COMPACTION_PLACEHOLDER: &str = "[Context note] The earlier part of this conversation was compacted by a different provider. That compaction summary is stored in an encrypted format that cannot be read under the current protocol, so the earlier context has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
+
+/// 把展开本地摘要后仍留在 input 里的原生 compaction 项（Responses 原生上游签发的 Fernet 密文，
+/// 网关无法解密）换成一条 user 占位说明，返回替换了几项。
+/// 位置不变：compaction 项本来就代替压缩前的整段历史，占位说明留在原处，前后顺序与配对不受影响。
+fn degrade_native_compaction_history(body: &mut Value) -> usize {
+    let placeholder = || {
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": NATIVE_COMPACTION_PLACEHOLDER }]
+        })
+    };
+    let is_native =
+        |item: &Value| item.get("type").and_then(Value::as_str) == Some(COMPACTION_OUTPUT_TYPE);
+    let mut degraded = 0;
+    match body.get_mut("input") {
+        Some(Value::Array(items)) => {
+            for item in items.iter_mut() {
+                if is_native(item) {
+                    *item = placeholder();
+                    degraded += 1;
+                }
+            }
+        }
+        Some(input @ Value::Object(_)) if is_native(input) => {
+            *input = json!([placeholder()]);
+            degraded = 1;
+        }
+        _ => {}
+    }
+    degraded
+}
+
+/// 加密 agent 消息（#3288）降级成的占位说明，措辞对齐 [`NATIVE_COMPACTION_PLACEHOLDER`]。
+const ENCRYPTED_AGENT_PLACEHOLDER: &str = "[Context note] An earlier agent message in this conversation was encrypted by a different provider and cannot be read under the current protocol, so its content has been omitted. Continue from the remaining conversation, and ask the user if essential earlier details are missing.";
+
+/// 判断一条消息的 content 是否携带当前协议读不了的加密 agent 内容。
+/// 与 `responses_content_to_chat_content` 的 fail-closed 判定保持一致：
+/// 只有已确认明文形态且每个片段都非 opaque 的 agent_message 才能透传，其余一律不可读。
+fn message_content_has_unreadable_encrypted_content(content: &Value) -> bool {
+    // 对象形态的 content 无法透传 encrypted_content（fail closed）。
+    if content.get("type").and_then(Value::as_str) == Some("encrypted_content") {
+        return true;
+    }
+    let Some(parts) = content.as_array() else {
+        return false;
+    };
+    let mut fragments: Vec<&str> = Vec::new();
+    for part in parts
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"))
+    {
+        match part
+            .get("encrypted_content")
+            .or_else(|| part.get("text"))
+            .and_then(Value::as_str)
+        {
+            Some(value) => fragments.push(value),
+            // 缺失或非字符串的加密片段同样读不了（转换层会 fail closed）。
+            None => return true,
+        }
+    }
+    if fragments.is_empty() {
+        return false;
+    }
+    !agent_message_has_confirmed_plaintext_shape(content)
+        || fragments
+            .iter()
+            .any(|value| value.is_empty() || encrypted_content_value_is_opaque(value))
+}
+
+fn unreadable_agent_message_placeholder() -> Value {
+    json!({
+        "type": "message",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": ENCRYPTED_AGENT_PLACEHOLDER }]
+    })
+}
+
+/// 把上一家 Responses 上游签发、当前协议读不了的加密 agent 消息（#3288：切换供应商后
+/// 残留在历史里）换成一条 user 占位说明，返回替换了几项。占位说明留在原处，
+/// 前后消息顺序与工具调用配对不受影响。已确认明文形态的 multi_agent v2 消息不受影响。
+fn degrade_unreadable_encrypted_agent_history(body: &mut Value) -> usize {
+    fn unreadable(item: &Value) -> bool {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if item_type == "encrypted_content" {
+                return true;
+            }
+            // 只有 agent_message 的已确认明文形态才允许透传加密片段（见转换层）；
+            // 其余 item 类型一律读不了。
+            if item_type != "agent_message" {
+                return item
+                    .get("content")
+                    .is_some_and(|content| {
+                        content.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                            || content.as_array().is_some_and(|parts| {
+                                parts.iter().any(|part| {
+                                    part.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                                })
+                            })
+                    });
+            }
+            if item.get("encrypted_content").is_some() {
+                return true;
+            }
+            item.get("content")
+                .is_some_and(message_content_has_unreadable_encrypted_content)
+        }
+    let mut degraded = 0;
+    match body.get_mut("input") {
+        Some(Value::Array(items)) => {
+            for item in items.iter_mut() {
+                if unreadable(item) {
+                    *item = unreadable_agent_message_placeholder();
+                    degraded += 1;
+                }
+            }
+        }
+        Some(input @ Value::Object(_)) if unreadable(input) => {
+            *input = json!([unreadable_agent_message_placeholder()]);
+            degraded = 1;
+        }
+        _ => {}
+    }
+    degraded
+}
+
 fn expand_local_compaction_history(body: &mut Value) {
     match body.get_mut("input") {
         Some(Value::Array(items)) => {
@@ -4387,17 +4516,20 @@ async fn open_vendor_responses_request(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    // 聚合指定了审批成员（#2703）时，codex-auto-review 先按它解析，
-    // 不再交给默认成员 / 轮转（默认成员是官方登录时会消耗官方额度）。
+    // 聚合指定了审批成员（#2703）或记忆成员（#3539）时，对应托管模型先按指定成员解析，
+    // 不再交给默认成员 / 轮转（不可用时直接 400 报错，绝不静默改派）。
     let aggregate_model = match if forced.is_some() {
         Ok(None)
     } else {
-        crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model).and_then(
-            |binding| match binding {
+        crate::aggregate_catalog::resolve_auto_review_member(&settings, &source_model)
+            .and_then(|binding| match binding {
+                Some(binding) => Ok(Some(binding)),
+                None => crate::aggregate_catalog::resolve_memory_member(&settings, &source_model),
+            })
+            .and_then(|binding| match binding {
                 Some(binding) => Ok(Some(binding)),
                 None => crate::aggregate_catalog::resolve_active_model(&settings, &source_model),
-            },
-        )
+            })
     } {
         Ok(binding) => binding,
         Err(error) => {
@@ -5251,6 +5383,7 @@ async fn open_vendor_responses_request(
         // 去掉一批加密项（先推理、后压缩结果）后对同一候选重发；没报这个错的请求不预读、不改动。
         // 各家拒收的状态码不一，4xx 都看，但只认错误体里的措辞。
         // #2917：上游说推理项的 content 必须为空（别家转换回来的明文思考），清空后对同一候选重发一次。
+        // #3533：上游明确拒收外来压缩检查点，从本机可见 rollout 生成文字交接并重试一次。
         let foreign_rejection_possible = foreign_retries < crate::foreign_reasoning::MAX_RETRIES
             && crate::foreign_reasoning::has_encrypted_items(&upstream_body);
         let foreign_compaction_possible = !foreign_compaction_handoff_retried
@@ -5267,8 +5400,9 @@ async fn open_vendor_responses_request(
             let mut error_text = String::new();
             let mut rejection = None;
             let sent_body = &upstream_body;
-            let inspected =
-                crate::responses_exec_transport::inspect_error_body(upstream, |status, _, body| {
+            let inspected = crate::responses_exec_transport::inspect_error_body(
+                upstream,
+                |status, _, body| {
                     if foreign_reasoning_handled
                         && content_rejection_possible
                         && crate::foreign_reasoning::is_reasoning_content_rejection(
@@ -5282,9 +5416,7 @@ async fn open_vendor_responses_request(
                         rejection = Some(HistoryRejection::ForeignCompaction);
                     } else if foreign_reasoning_handled
                         && foreign_rejection_possible
-                        && crate::foreign_reasoning::is_unverifiable_reasoning_rejection(
-                            status, body,
-                        )
+                        && crate::foreign_reasoning::is_unverifiable_reasoning_rejection(status, body)
                     {
                         rejection = Some(HistoryRejection::EncryptedContent);
                     }
@@ -6577,6 +6709,7 @@ async fn prepare_foreign_compaction_handoff(
     true
 }
 
+
 /// 上游不收推理项的明文 `content`（#2917，DeepSeek / GLM 转换回来的思考过程）：清空所有推理项的
 /// `content` 并记住这家（`scope`，见 [`foreign_reasoning_scope`]）的这个模型不收，调用方随后对同一候选
 /// 重发——重发时请求从头重建，[`crate::foreign_reasoning::strip_remembered_reasoning_content`] 会再清空。
@@ -7658,6 +7791,17 @@ async fn upstream_request_parts(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let model = request_model.as_str();
+    let effective_relay_owned = {
+        let resolved = relay.protocol_for_model(model);
+        if resolved != relay.protocol {
+            let mut cloned = relay.clone();
+            cloned.protocol = resolved;
+            Some(cloned)
+        } else {
+            None
+        }
+    };
+    let relay = effective_relay_owned.as_ref().unwrap_or(relay);
     let compatibility_enabled = relay.request_compatibility_enabled();
     let reasoning_mode = if compatibility_enabled {
         relay.model_reasoning_parameters(model)
@@ -10143,13 +10287,27 @@ fn append_responses_item(
         }
         _ => {
             flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
+            let is_agent = item.get("type").and_then(Value::as_str) == Some("agent_message");
+            // 顶层带 encrypted_content 的 agent_message 与 Gemini 路径一致 fail-closed，绝不透传其中片段（#3519）。
+            if is_agent && item.get("encrypted_content").is_some() {
+                return Err(UnsupportedEncryptedAgentContent.into());
+            }
             if let Some(content) = item.get("content") {
                 let role = responses_role_to_chat_role(item.get("role").and_then(Value::as_str));
                 if content.is_null() && role != "assistant" {
                     return Ok(());
                 }
-                let allow_plaintext_encrypted_content = item.get("type").and_then(Value::as_str)
-                    == Some("agent_message")
+                // Multi-Agent v2 回程（#3519）：纯文本 FINAL_ANSWER 的头和正文在同一个
+                // input_text/output_text 片段里，没有 encrypted_content 载荷片段。
+                // 兼容转换时把整条消息降成 user 消息，保留结果正文。
+                let plaintext_return = (is_agent && agent_message_content_is_text_only(content))
+                    .then(|| crate::xai_responses::agent_message_as_user(item))
+                    .flatten();
+                let (role, content) = match &plaintext_return {
+                    Some(message) => ("user", &message["content"]),
+                    None => (role, content),
+                };
+                let allow_plaintext_encrypted_content = is_agent
                     && agent_message_has_confirmed_plaintext_shape(content);
                 let mut message = json!({
                     "role": role,
@@ -10733,24 +10891,65 @@ fn image_part_to_chat(part: &Value) -> Option<Value> {
     Some(json!({ "type": "image_url", "image_url": image_url }))
 }
 
+/// Multi-Agent v2 回程的纯文本形态（#3519）：全部为无 `encrypted_content` 的文本片段。
+pub(crate) fn agent_message_content_is_text_only(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        !parts.is_empty()
+            && parts.iter().all(|part| {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("input_text" | "output_text")
+                ) && part.get("text").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none()
+            })
+    })
+}
+
+/// 在已确认明文形态内取可透传的载荷文本：空值或 opaque 密文都不可读。
+pub(crate) fn readable_agent_payload(part: &Value) -> Option<&str> {
+    part.get("encrypted_content")
+        .or_else(|| part.get("text"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && !encrypted_content_value_is_opaque(value))
+}
+
 /// 已确认的 multi_agent v2 agent_message 明文形态：
-/// content[] 同时包含以 `Payload:` 结尾的 input_text 头部和 encrypted_content 载荷片段。
-/// 只有这一种结构允许把 encrypted_content 片段按明文文本透传；其余一律 fail closed。
+/// 去程同时包含以 `Payload:` 结尾的 input_text 头部和可读的 encrypted_content 明文载荷片段，
+/// 回程则只包含纯文本片段（#3519）。顶层 `encrypted_content` 由调用方单独 fail-closed 拦截。
 pub(crate) fn agent_message_has_confirmed_plaintext_shape(content: &Value) -> bool {
+    if agent_message_content_is_text_only(content) {
+        return true;
+    }
     let Some(parts) = content.as_array() else {
         return false;
     };
     let has_payload_header = parts.iter().any(|part| {
         part.get("type").and_then(Value::as_str) == Some("input_text")
+            && part.get("encrypted_content").is_none()
             && part
                 .get("text")
                 .and_then(Value::as_str)
                 .is_some_and(|text| text.trim_end().ends_with("Payload:"))
     });
-    let has_payload_fragment = parts
-        .iter()
-        .any(|part| part.get("type").and_then(Value::as_str) == Some("encrypted_content"));
-    has_payload_header && has_payload_fragment
+    if !has_payload_header {
+        return false;
+    }
+    let mut has_payload_fragment = false;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("encrypted_content") if readable_agent_payload(part).is_some() => {
+                has_payload_fragment = true;
+            }
+            Some("input_text" | "output_text")
+                if part.get("text").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            Some("input_image")
+                if part.get("image_url").is_some_and(Value::is_string)
+                    && part.get("encrypted_content").is_none() => {}
+            _ => return false,
+        }
+    }
+    has_payload_fragment
 }
 
 fn responses_content_to_chat_content(
@@ -10806,14 +11005,7 @@ fn responses_content_to_chat_content(
                 if !allow_plaintext_encrypted_content {
                     return Err(UnsupportedEncryptedAgentContent.into());
                 }
-                let value = part
-                    .get("encrypted_content")
-                    .or_else(|| part.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if value.is_empty() || encrypted_content_value_is_opaque(value) {
-                    return Err(UnsupportedEncryptedAgentContent.into());
-                }
+                let value = readable_agent_payload(part).ok_or(UnsupportedEncryptedAgentContent)?;
                 chat_parts.push(json!({ "type": "text", "text": value }));
             }
             _ => {}
@@ -13928,6 +14120,36 @@ mod response_compatibility_tests {
     }
 
     #[test]
+    fn glm_dialect_maps_effort_to_low_high_max() {
+        // GLM 走 Thinking 方言：官方只接受 low/high/max，medium 折到 high、xhigh 折到 max。
+        assert_eq!(
+            infer_chat_reasoning_style("glm-5.4"),
+            ChatReasoningStyle::Thinking
+        );
+        assert_eq!(
+            infer_chat_reasoning_style("z-ai/glm-5.3"),
+            ChatReasoningStyle::Thinking
+        );
+        for (requested, expected) in [
+            ("minimal", Some("low")),
+            ("low", Some("low")),
+            ("medium", Some("high")),
+            ("high", Some("high")),
+            ("xhigh", Some("max")),
+            ("max", Some("max")),
+            ("none", None),
+        ] {
+            assert_eq!(
+                map_chat_reasoning_effort(requested, ChatReasoningStyle::Thinking),
+                expected,
+                "Thinking 方言对 {requested} 的映射"
+            );
+        }
+        // GLM-5.4 属于「不能关思考」：不发 disabled，避免上游 400。
+        assert!(thinking_cannot_be_disabled("glm-5.4"));
+    }
+
+    #[test]
     fn empty_web_search_call_is_failed_in_non_stream_response() {
         let request = json!({
             "model": "gemini-3.8-flash",
@@ -14506,6 +14728,9 @@ mod unlisted_model_mapping_tests {
             model_mappings_enabled: true,
             model_mappings: Vec::new(),
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }];
         // 聚合有自己的按成员归因与「不做静默改派」策略，不在此映射。
         assert_eq!(unlisted_model_replacement(&settings, "gpt-5.4"), None);
@@ -16838,11 +17063,14 @@ pub(crate) fn uses_protected_local_request(
 ) -> bool {
     // cpx 是用户显式启用的新聚合入口；官方模式及带账号来源的 URL 始终保留账号校验。
     let explicit_source = crate::official_experience::route_provider_id_from_path(path).is_some();
-    let _ = body;
+    let memory_model = body
+        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .and_then(|body| body.get("model").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|model| crate::aggregate_catalog::is_aggregate_memory_model(&model));
     let cpx = !settings.official_experience.enabled
         && !settings.official_login_mixed_mode
         && !explicit_source
-        && crate::aggregate_catalog::active_model_aggregation(settings).is_some();
+        && (memory_model || crate::aggregate_catalog::active_model_aggregation(settings).is_some());
     !cpx && uses_protected_local_route(settings, path)
 }
 
@@ -17516,5 +17744,54 @@ mod callless_function_output_tests {
             .unwrap();
         assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
         assert_eq!(assistant["tool_calls"][0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn degrade_unreadable_encrypted_agent_history_handles_top_level_encrypted_without_content() {
+        let mut body = json!({
+            "input": [
+                { "type": "agent_message", "encrypted_content": "opaque-1" },
+                { "type": "agent_message", "encrypted_content": "opaque-2", "content": null },
+                {
+                    "type": "agent_message",
+                    "author": "/root/worker",
+                    "recipient": "/root",
+                    "content": [{ "type": "input_text", "text": "Message Type: FINAL_ANSWER\nPayload:\nOK" }]
+                }
+            ]
+        });
+        let count = degrade_unreadable_encrypted_agent_history(&mut body);
+        assert_eq!(count, 2, "无 content 与 content: null 的顶层加密 agent_message 均应降级");
+        assert_eq!(body["input"][0]["type"], "message");
+        assert_eq!(body["input"][1]["type"], "message");
+        assert_eq!(
+            body["input"][2]["type"], "agent_message",
+            "纯文本 FINAL_ANSWER 回程不应被误降级"
+        );
+
+        // 直接调用 append_responses_item（绕过前置降级）时，顶层加密 agent_message 仍 fail-closed。
+        let mut messages = Vec::new();
+        let mut pending_tool_calls = Vec::new();
+        let mut pending_reasoning = Vec::new();
+        let mut seen_tool_call_ids = std::collections::BTreeSet::new();
+        let mut seen_tool_output_ids = std::collections::BTreeSet::new();
+        let sealed_item = json!({
+            "type": "agent_message",
+            "encrypted_content": "opaque-sealed",
+            "content": [{ "type": "input_text", "text": "must-not-leak" }]
+        });
+        let err = append_responses_item(
+            &sealed_item,
+            &mut messages,
+            &mut pending_tool_calls,
+            &mut pending_reasoning,
+            &mut seen_tool_call_ids,
+            &mut seen_tool_output_ids,
+        )
+        .expect_err("顶层加密 agent_message 在 append_responses_item 应 fail-closed");
+        assert!(
+            err.downcast_ref::<UnsupportedEncryptedAgentContent>().is_some(),
+            "应返回 UnsupportedEncryptedAgentContent，实际：{err}"
+        );
     }
 }

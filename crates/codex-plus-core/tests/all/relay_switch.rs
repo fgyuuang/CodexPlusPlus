@@ -401,6 +401,9 @@ fn switch_to_aggregate_relay_allows_empty_config_snapshot() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         active_aggregate_relay_id: "agg".to_string(),
         ..BackendSettings::default()
@@ -447,6 +450,9 @@ fn mixed_aggregate_target_preserves_auth_until_explicit_login_restore() {
         official_login_mixed_mode: true,
         official_login_relay_id: "official".to_string(),
         aggregate_relay_profiles: vec![AggregateRelayProfile {
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
             auto_review_relay_id: String::new(),
             id: "agg".to_string(),
             name: "聚合供应商".to_string(),
@@ -898,6 +904,9 @@ fn official_oauth_survives_aggregate_round_trip() {
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         active_aggregate_relay_id: "agg".to_string(),
         ..BackendSettings::default()
@@ -979,6 +988,9 @@ fn aggregate_target_settings(api: RelayProfile, aggregate: RelayProfile) -> Back
             default_relay_id: String::new(),
             sync_default_member_login: false,
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         active_aggregate_relay_id: "agg".to_string(),
         ..BackendSettings::default()
@@ -1215,6 +1227,9 @@ fn switch_restores_profiles_filtered_out_of_request() {
             model_mappings_enabled: true,
             model_mappings: Vec::new(),
             auto_review_relay_id: String::new(),
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
         }],
         ..BackendSettings::default()
     };

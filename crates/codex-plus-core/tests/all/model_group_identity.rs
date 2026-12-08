@@ -54,6 +54,9 @@ fn aggregate(member_ids: &[&str], default_relay_id: &str) -> AggregateRelayProfi
         model_mappings_enabled: true,
         model_mappings: Vec::new(),
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     }
 }
 

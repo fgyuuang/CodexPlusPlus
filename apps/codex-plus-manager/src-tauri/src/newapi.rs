@@ -1580,6 +1580,9 @@ mod tests {
             },
         ];
         settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+            memory_relay_id: String::new(),
+            memory_extract_model: String::new(),
+            memory_consolidation_model: String::new(),
             auto_review_relay_id: String::new(),
             id: "only-newapi".to_string(),
             name: "Only NewAPI".to_string(),

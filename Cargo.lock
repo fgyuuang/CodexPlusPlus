@@ -543,8 +543,8 @@ dependencies = [
 
 [[package]]
 name = "claude-local"
-version = "0.1.15"
-source = "git+https://github.com/BigPizzaV3/ClaudeMom?rev=5175302e6303af2ca92feb3769cf1dac41ed1f2d#5175302e6303af2ca92feb3769cf1dac41ed1f2d"
+version = "0.1.17"
+source = "git+https://github.com/BigPizzaV3/ClaudeMom?rev=fadf58fb641e946246ef47a8fa007770e1564e83#fadf58fb641e946246ef47a8fa007770e1564e83"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-core"
-version = "2.9.7"
+version = "2.9.8"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-data"
-version = "2.9.7"
+version = "2.9.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-launcher"
-version = "2.9.7"
+version = "2.9.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-manager"
-version = "2.9.7"
+version = "2.9.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "codex-plus-mobile-relay"
-version = "2.9.7"
+version = "2.9.8"
 dependencies = [
  "anyhow",
  "futures-util",

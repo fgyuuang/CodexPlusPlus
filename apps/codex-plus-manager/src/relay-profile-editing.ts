@@ -923,6 +923,9 @@ export function normalizeAggregateProfilesFromRelayProfiles(profiles: RelayProfi
             defaultRelayId: aggregate.defaultRelayId ?? "",
             syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
             autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+            memoryRelayId: aggregate.memoryRelayId ?? "",
+            memoryExtractModel: aggregate.memoryExtractModel ?? "",
+            memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
         };
     });
 }
@@ -1283,21 +1286,37 @@ export function normalizeAggregateConfig(
         profileId: route.profileId,
         priority: clampAggregateRoutePriority(route.priority),
     }));
-    // 默认供应商必须是当前成员；成员被移出（或值不再合法）时自动清空为「未设置」。
-    const defaultRelayId = normalizeAggregateDefaultRelayId(aggregate?.defaultRelayId, new Set(members.map((member) => member.profileId)));
-    // 审批成员同样必须是当前成员；成员被移出时清空为「未设置」（#2703）。
-    const autoReviewRelayId = normalizeAggregateDefaultRelayId(aggregate?.autoReviewRelayId, new Set(members.map((member) => member.profileId)));
-    return {
-        strategy: modelAggregationEnabled ? "failover" : strategy,
-        modelAggregationEnabled,
-        modelMappingsEnabled,
-        modelMappings,
-        members,
-        routes,
-        defaultRelayId,
-        syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
-        autoReviewRelayId,
-    };
+  // 默认供应商必须是当前成员；成员被移出（或值不再合法）时自动清空为「未设置」。
+  const defaultRelayId = normalizeAggregateDefaultRelayId(
+    aggregate?.defaultRelayId,
+    new Set(members.map((member) => member.profileId)),
+  );
+  // 审批成员同样必须是当前成员；成员被移出时清空为「未设置」（#2703）。
+  const autoReviewRelayId = normalizeAggregateDefaultRelayId(
+    aggregate?.autoReviewRelayId,
+    new Set(members.map((member) => member.profileId)),
+  );
+  // 记忆成员同样必须是当前成员；成员被移出时一并清空记忆成员与两阶段模型（#3539）。
+  const memoryRelayId = normalizeAggregateDefaultRelayId(
+    aggregate?.memoryRelayId,
+    new Set(members.map((member) => member.profileId)),
+  );
+  const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+  const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+  return {
+    strategy: modelAggregationEnabled ? "failover" : strategy,
+    modelAggregationEnabled,
+    modelMappingsEnabled,
+    modelMappings,
+    members,
+    routes,
+    defaultRelayId,
+    syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
+    autoReviewRelayId,
+    memoryRelayId,
+    memoryExtractModel,
+    memoryConsolidationModel,
+  };
 }
 
 export function clampAggregateWeight(value: number): number {
@@ -1492,6 +1511,9 @@ export function hydrateAggregateRelayProfile(profile: RelayProfile, aggregate: A
             defaultRelayId: aggregate.defaultRelayId ?? "",
             syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
             autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+            memoryRelayId: aggregate.memoryRelayId ?? "",
+            memoryExtractModel: aggregate.memoryExtractModel ?? "",
+            memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
         },
     };
 }

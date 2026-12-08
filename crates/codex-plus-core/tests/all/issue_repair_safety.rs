@@ -179,6 +179,9 @@ fn publication_fixture() -> (
         model_mappings_enabled: true,
         model_mappings: Vec::new(),
         auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
     };
     let mut settings = BackendSettings::default();
     settings.active_relay_id = "agg".into();

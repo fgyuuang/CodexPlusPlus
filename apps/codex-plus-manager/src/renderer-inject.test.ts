@@ -1272,7 +1272,7 @@ describe("renderer injection header compatibility", () => {
     const embeddedNav = renderer.slice(renderer.indexOf("function installCodexPlusEmbeddedNav("), renderer.indexOf("function installCodexPlusEmbeddedNav(") + 4000);
     assert.match(embeddedNav, /data-codex-plus-embedded-nav-body="true"/);
     assert.doesNotMatch(embeddedNav, /data-codex-plus-page-nav-body/);
-    assert.match(embeddedNav, /new MutationObserver\(syncSection\)\.observe\(pageBody, \{ childList: true, subtree: true \}\)/);
+    assert.match(embeddedNav, /window\.__codexPlusEmbeddedSectionObserver = new MutationObserver\(syncSection\);\n\s*window\.__codexPlusEmbeddedSectionObserver\.observe\(pageBody, \{ childList: true, subtree: true \}\)/);
     assert.match(embeddedNav, /window\.localStorage\.setItem\(`codex-plus-section-nav:\$\{section\.nav\.title\}`, sectionId\)/);
     // 克隆来的图标栏入口去掉原生悬浮区标记，否则停在我们的入口上会浮出模板那一项的原生侧栏。
     const railButton = renderer.slice(renderer.indexOf("function createCodexPlusRailButton("), renderer.indexOf("function createCodexPlusRailButton(") + 2500);
@@ -1440,8 +1440,8 @@ describe("renderer injection header compatibility", () => {
     // 市场走 bridge 的两个新路由。
     assert.match(renderer, /postJson\("\/script-market\/list", \{\}\)/);
     assert.match(renderer, /postJson\("\/script-market\/install", \{ id \}\)/);
-    // 分栏与管理器「拓展」页一致：精选 / 社区 / 本地 / 我发布的 / dsh 插件。
-    assert.match(renderer, /\["market", "精选"\],\s*\["community", "社区"\],\s*\["installed", "本地"\],\s*\["mine", "我发布的"\],\s*\["dsh", "dsh 插件"\]/);
+    // 分栏与管理器「拓展」页一致：市场（精选与社区合并）/ 本地 / 我发布的 / dsh 插件。
+    assert.match(renderer, /\["market", "市场"\],\s*\["installed", "本地"\],\s*\["mine", "我发布的"\],\s*\["dsh", "dsh 插件"\]/);
     const start = renderer.indexOf("  function refreshCodexPlusExtensionsView()");
     const end = renderer.indexOf("  function codexPlusExtensionsSelectionDetail()", start);
     assert.ok(start >= 0 && end > start);
@@ -2126,7 +2126,7 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     html = sortRuntime.overview();
     assert.match(html, /aria-expanded="true"/);
     const items = Array.from(html.matchAll(/role="menuitemradio" aria-checked="(true|false)" data-codex-extensions-sort-value="(\w+)"><span class="codex-plus-menu-item-label">([^<]+)</g)).map((match) => [match[2], match[3], match[1]]);
-    assert.deepEqual(items, [["default", "默认顺序", "false"], ["updated", "最近更新", "false"], ["name", "名称", "true"]]);
+    assert.deepEqual(items, [["default", "默认顺序", "false"], ["updated", "最近更新", "false"], ["stars", "星数", "false"], ["name", "名称", "true"]]);
     assert.equal(html.match(/M12\.7216 2\.99666/g)?.length, 1, "only the selected item carries the check mark");
     // 选一项：改排序并收起菜单。
     assert.equal(sortRuntime.click(fakeTarget({ "data-codex-extensions-sort-value": "updated" })), true);
@@ -2222,6 +2222,40 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     runtime.click(fakeTarget({ "data-codex-community-enabled": "true" }));
     await settle();
     assert.match(runtime.overview(), /社区拓展已关闭，不会访问 GitHub。/);
+  });
+
+  it("merges curated and community extensions into 市场 and deduplicates overlapping repos", async () => {
+    const runtime = extensionRuntime(await readFile(rendererPath, "utf8"), { sources: true });
+    const permissions = { backend: "", hooks: [], gatewayRequest: 0, gatewayResponse: 0, tools: [], routes: [], renderer: [] };
+    runtime.responses["/extension-market/community:list"] = () => ({
+      enabled: true,
+      fetchedAt: Math.floor(Date.now() / 1000) - 60,
+      problems: [],
+      message: "",
+      entries: [
+        { repo: "BigPizzaV3/codexpp-request-toasts", url: "https://github.com/BigPizzaV3/codexpp-request-toasts", owner: "BigPizzaV3", ownerAvatar: "", name: "重复的社区项", id: "request-toasts", description: "dup", stars: 100, pushedAt: "2026-12-01", compatible: true, engine: 1, keywords: [], permissions, installed: null },
+        { repo: "alice/community-only", url: "https://github.com/alice/community-only", owner: "alice", ownerAvatar: "", name: "纯社区拓展", id: "community-only", description: "only community", stars: 12, pushedAt: "2026-12-02", compatible: true, engine: 1, keywords: [], permissions, installed: null },
+      ],
+    });
+    runtime.load("market");
+    await settle();
+    runtime.configure([], [], {
+      filter: "market",
+      packages: [
+        { kind: "package", id: "request-toasts", name: "请求滚动提示", description: "curated", repo: "BigPizzaV3/codexpp-request-toasts", official: true, version: "0.2.0", tag: "v0.2.0", sha: "a".repeat(40), installed: false, localSource: false, tags: [] },
+      ],
+    });
+    const html = runtime.overview();
+    const names = Array.from(html.matchAll(/codex-plus-extension-card-title">([^<]+)</g)).map((match) => match[1]);
+    assert.deepEqual(names, ["纯社区拓展", "请求滚动提示"]);
+    assert.match(html, /市场 <span class="codex-plus-extensions-filter-count">2<\/span>/);
+    assert.match(html, />社区</);
+    // 点社区卡片主区在应用内展开详情（带预览图、安全体检和一键安装链接），不用直接跳出浏览器。
+    assert.equal(runtime.click(fakeTarget({ "data-codex-community-select": "alice/community-only" })), true);
+    const communityDetail = runtime.detail();
+    assert.match(communityDetail, /安全体检/);
+    assert.match(communityDetail, /data-codex-copy-install-link="alice\/community-only"/);
+    assert.match(communityDetail, /data-codex-community-install="alice\/community-only"/);
   });
 
   it("renders 我发布的 and only deletes a repo after its name is typed back", async () => {
@@ -4332,7 +4366,7 @@ describe("拓展接口层", () => {
     }
     assert.ok(routes.includes("/usage/history"), "只读用量历史应开放给拓展");
     assert.ok(routes.includes("/usage/executions"), "工具分类元数据应开放给拓展");
-    assert.ok(!routes.includes("/usage/execution-detail"), "工具原文须独立授权，不能随元数据开放");
+    assert.ok(routes.includes("/usage/execution-detail"), "独立授权的工具原文应开放给拓展");
     assert.ok(routes.includes("/usage/archive"), "固定 schema 的独立消费者封存应开放给拓展");
     assert.ok(routes.includes("/diagnostics/log"), "诊断上报应保持开放");
     assert.ok(routes.includes("/cdp/targets"), "CDP 页面列表应开放给拓展");
@@ -4356,11 +4390,10 @@ describe("拓展接口层", () => {
     const routeType = declarations.match(/type CodexPlusExtensionRoute\s*=([\s\S]*?);/);
     assert.ok(routeType, "找不到公开路由类型");
     const declared = Array.from(routeType[1].matchAll(/"([^"]+)"/g), ([, route]) => route);
-    for (const route of ["/usage/history", "/usage/archive", "/usage/executions"]) {
+    for (const route of ["/usage/history", "/usage/archive", "/usage/executions", "/usage/execution-detail"]) {
       assert.ok(routes.includes(route), `${route} 未开放`);
       assert.ok(declared.includes(route), `${route} 缺少公开类型`);
     }
-    assert.ok(!declared.includes("/usage/execution-detail"), "未开放的原文接口不应声明为公开类型");
   });
 
   it("接口对象在 IIFE 收尾前挂载", async () => {
@@ -6840,5 +6873,48 @@ describe("app-server 连接 scope 缓存回退", () => {
     assert.equal(env.waits.length, 1);
     assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
     assert.notEqual(env.state().last, staleScope);
+  });
+});
+
+describe("Codex 侧注入设置项英文词表覆盖（#3335）", () => {
+  it("enhancement-settings.json 中全部分组、设置项、内置拓展与行内输入均提供英文文案字段", async () => {
+    const catalog = JSON.parse(await readFile(settingsCatalogUrl, "utf8")) as {
+      groups?: Array<{ id: string; title?: string; titleEn?: string; description?: string; descriptionEn?: string }>;
+      items?: Array<{
+        key: string;
+        title?: string;
+        titleEn?: string;
+        description?: string;
+        descriptionEn?: string;
+        descriptionWhenEnhancementsOn?: string;
+        descriptionWhenEnhancementsOnEn?: string;
+        codexInputs?: Array<{ id: string; label?: string; labelEn?: string; hint?: string; hintEn?: string }>;
+      }>;
+      builtins?: Array<{ id: string; title?: string; titleEn?: string; description?: string; descriptionEn?: string }>;
+    };
+    const hasCjk = (value: string) => /[\u4e00-\u9fff]/.test(value);
+    const missing: string[] = [];
+    const check = (who: string, zh?: string, en?: string) => {
+      if (!zh || !hasCjk(zh)) return;
+      if (!en || !en.trim() || hasCjk(en)) missing.push(`${who}: ${zh}`);
+    };
+    for (const group of catalog.groups ?? []) {
+      check(`group:${group.id}.title`, group.title, group.titleEn);
+      check(`group:${group.id}.description`, group.description, group.descriptionEn);
+    }
+    for (const item of catalog.items ?? []) {
+      check(`item:${item.key}.title`, item.title, item.titleEn);
+      check(`item:${item.key}.description`, item.description, item.descriptionEn);
+      check(`item:${item.key}.descriptionWhenEnhancementsOn`, item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn);
+      for (const input of item.codexInputs ?? []) {
+        check(`input:${input.id}.label`, input.label, input.labelEn);
+        check(`input:${input.id}.hint`, input.hint, input.hintEn);
+      }
+    }
+    for (const builtin of catalog.builtins ?? []) {
+      check(`builtin:${builtin.id}.title`, builtin.title, builtin.titleEn);
+      check(`builtin:${builtin.id}.description`, builtin.description, builtin.descriptionEn);
+    }
+    assert.deepEqual(missing, [], `以下 enhancement-settings.json 条目缺少英文文案：\n${missing.join("\n")}`);
   });
 });

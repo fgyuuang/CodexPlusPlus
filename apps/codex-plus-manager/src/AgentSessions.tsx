@@ -10,7 +10,7 @@ import { RefreshCw, TriangleAlert, Undo2, X } from "lucide-react";
 import { appConfirm } from "./app-dialog";
 import { t, tf } from "./i18n";
 import { agentName, shortPath, type AgentSessionView, type SessionAgent } from "./gateway-model";
-import { AGENT_ICONS, AgentIcon, type Notify } from "./gateway-ui";
+import { AgentIcon, type Notify } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxFilters, CxLoading, CxSection, CxToolbar } from "./cx-layout";
 import { matchesManagementQuery, normalizeProjectPath } from "./management-model";
 import { SessionRow, useCopyFeedback } from "./ProjectSessionPage";
@@ -56,7 +56,7 @@ async function loadAgentSessions(agent: SessionAgent, codexQuery: string): Promi
 }
 
 /** 传入 `agent` 时由外层页签决定显示哪个 Agent 的会话，不再显示本组件自己的筛选条。 */
-export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[] }) {
+export function SessionsView({ notify, agent: fixedAgent, hiddenAgents, showGrok = false }: { notify: Notify; agent?: SessionAgent | "all"; hiddenAgents?: readonly string[]; showGrok?: boolean }) {
   const [lists, setLists] = useState<Partial<Record<SessionAgent, AgentList>>>(memo.lists);
   const [ownAgent, setAgentState] = useState<SessionAgent | "all">(memo.agent);
   const agent = fixedAgent ?? ownAgent;
@@ -68,7 +68,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { noti
     memo.agent = next;
     setAgentState(next);
   };
-  const visibleSessionAgents = useMemo(() => filterVisibleSessionAgents(SESSION_AGENTS, hiddenAgents), [hiddenAgents]);
+  const visibleSessionAgents = useMemo(() => filterVisibleSessionAgents(SESSION_AGENTS, hiddenAgents, showGrok), [hiddenAgents, showGrok]);
   const effectiveAgent: SessionAgent | "all" = !fixedAgent && agent !== "all" && !visibleSessionAgents.includes(agent) ? "all" : agent;
   // 「全部」只读未隐藏 Agent 的会话。
   const wanted = useMemo(() => (effectiveAgent === "all" ? visibleSessionAgents : [effectiveAgent]), [effectiveAgent, visibleSessionAgents]);
@@ -225,7 +225,7 @@ export function SessionsView({ notify, agent: fixedAgent, hiddenAgents }: { noti
       <CxToolbar onQuery={search} placeholder={t("搜索标题或目录")} query={query} />
       {fixedAgent ? null : (
         <CxFilters
-          items={filters.map((item) => ({ id: item.id, label: item.label, count: item.count, icon: item.id !== "all" ? <img alt="" className="gw-tab-icon" src={AGENT_ICONS[item.id === "codex" ? "codexApp" : item.id]} /> : undefined }))}
+          items={filters.map((item) => ({ id: item.id, label: item.label, count: item.count, icon: item.id !== "all" ? <AgentIcon agent={item.id} className="gw-tab-icon" /> : undefined }))}
           label={t("按 Agent 查看会话")}
           onChange={setAgent}
           value={effectiveAgent}

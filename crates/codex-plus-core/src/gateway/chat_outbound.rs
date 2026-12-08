@@ -933,6 +933,7 @@ impl ResponsesUsage {
             cached_tokens_known: Some(self.cached_tokens_known),
             workbuddy_credits: None,
             reasoning_tokens: self.reasoning_tokens,
+            service_tier: None,
         }
     }
 

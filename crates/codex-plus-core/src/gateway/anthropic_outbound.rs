@@ -674,6 +674,9 @@ impl ResponsesSseToAnthropicSse {
         self.usage = response
             .get("usage")
             .and_then(crate::request_log::usage_from_usage_value);
+        if let Some(usage) = &mut self.usage {
+            usage.service_tier = response.get("service_tier").and_then(Value::as_str).map(str::to_string);
+        }
         let stop_reason = stop_reason(response, self.emitted_tool_use);
         push_event(
             output,

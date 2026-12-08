@@ -148,7 +148,7 @@ export function HubOverview({
               ].join(" · ")}
             </p>
             <dl>
-              <div><dt>{t("请求")}</dt><dd>{totals.requests}</dd></div>
+              <div title={t("本次启动后经过本地服务的近期请求数")}><dt>{t("近期请求")}</dt><dd>{totals.requests}</dd></div>
               <div><dt>{t("换上游")}</dt><dd data-tone={totals.rerouted ? "warn" : undefined}>{totals.rerouted}</dd></div>
               <div><dt>{t("冷却 Key")}</dt><dd data-tone={totals.coolingKeys ? "warn" : undefined}>{totals.coolingKeys}</dd></div>
               <div><dt>{t("熔断")}</dt><dd data-tone={totals.openBreakers ? "err" : undefined}>{totals.openBreakers}</dd></div>
