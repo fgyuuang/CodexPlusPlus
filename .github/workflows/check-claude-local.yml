@@ -6,8 +6,6 @@ name: Check claude-local pin
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "41 1 * * *"
 
 permissions:
   contents: read
