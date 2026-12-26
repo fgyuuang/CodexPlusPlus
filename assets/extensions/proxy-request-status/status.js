@@ -195,7 +195,8 @@
     const display = metadata && typeof codexPlusModelDisplayName === "function"
       ? codexPlusModelDisplayName(metadata, raw)
       : metadata?.displayName;
-    const source = String(request?.relayName || "").trim();
+    const relay = String(request?.relayName || "").trim();
+    const source = relay === "Codex++ 本地服务" ? "" : relay;
     const prefix = "codex_plus_official_schedule:";
     const linked = /^local-official-[a-f0-9]{64}\/(.+)$/.exec(raw);
     if (raw.startsWith(prefix) || linked || (raw.startsWith("group/") && request?.upstreamModel)) {
@@ -205,6 +206,7 @@
       return `${name} · ${source || codexPlusProxyStatusText().selectingAccount}`;
     }
     const name = display || raw;
+    if (source && !raw.includes("/") && !name.includes(source)) return `${source} · ${name}`;
     return source && !name.includes(source) ? `${name} · ${source}` : name;
   }
 

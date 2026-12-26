@@ -2280,7 +2280,10 @@ fn resolve_plan_with(
                     &error.action,
                     &crate::gateway::store::SubscriptionLimitAction::Stop
                 );
-                blocked = Some(error);
+                // NextPermitted 对 API 的过滤不应盖掉前面的订阅额度错误。
+                if error.status != 403 || blocked.is_none() {
+                    blocked = Some(error);
+                }
                 if stop {
                     break;
                 }
@@ -2636,6 +2639,10 @@ mod tests {
             .is_err(),
             "only an explicitly configured stop policy may stop API failover"
         );
+        gateway.providers[0].subscription_policy.as_mut().unwrap().on_limit =
+            crate::gateway::store::SubscriptionLimitAction::NextPermitted;
+        let err = resolve_plan(&gateway, &ToolId::Claude, "group/legacy-quota-failover", None).unwrap_err();
+        assert_eq!(err.downcast_ref::<crate::gateway::quota::SubscriptionBlocked>().unwrap().status, 429);
     }
 
     fn pair(relay: &str, model: &str) -> (String, String) {
